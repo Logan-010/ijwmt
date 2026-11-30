@@ -1,6 +1,6 @@
 active-repositories: hackage.haskell.org:merge
-constraints: any.Cabal ==3.14.2.0,
-             any.Cabal-syntax ==3.14.2.0,
+constraints: any.Cabal ==3.16.1.0,
+             any.Cabal-syntax ==3.16.1.0,
              any.ansi-terminal ==1.1.5,
              ansi-terminal -example,
              any.ansi-terminal-types ==1.1.3,

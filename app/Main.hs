@@ -28,13 +28,6 @@ import System.Environment (getArgs)
 import System.IO (hPutStrLn, stderr)
 import qualified Torrent as T
 
-firstSuccessful :: [IO a] -> IO a
-firstSuccessful [] = fail "None successful"
-firstSuccessful (h : t) =
-  try h >>= \case
-    Left (_ :: IOError) -> firstSuccessful t
-    Right v -> pure v
-
 main :: IO ()
 main = do
   args <- getArgs
@@ -147,3 +140,9 @@ main = do
                                   tr
 
                                 unless (null tasks) (void $ waitAny tasks)
+  where
+    firstSuccessful [] = fail "None successful"
+    firstSuccessful (h : t) =
+      try h >>= \case
+        Left (_ :: IOError) -> firstSuccessful t
+        Right v -> pure v
