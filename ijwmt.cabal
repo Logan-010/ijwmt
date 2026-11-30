@@ -25,10 +25,12 @@ executable ijwmt
     Capabilities
     Magnet
     Network.PeerPool
+    Pb
     System.Args
     Torrent
 
   build-depends:
+    , ascii-progress
     , async
     , base             >=4.20.2.0 && <4.22
     , bytestring

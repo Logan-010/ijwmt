@@ -4,6 +4,7 @@
 module Main (main) where
 
 import Control.Concurrent.Async (cancel, waitAny)
+import Control.Concurrent.MVar (newMVar)
 import Control.Exception (Handler (..), IOException, bracket, catches, displayException, onException)
 import Control.Monad (unless, void, (>=>))
 import Data.BitTorrent (TorrentV1 (infoHash), TorrentV2 (infoHash))
@@ -24,10 +25,12 @@ import Network.HTTP.Client (HttpException)
 import Network.PeerPool (acceptTCPTask, acceptUTPTask, newPeerPool, registerTorrent)
 import Network.Socket (close)
 import qualified System.Args as AG
+import System.Console.AsciiProgress (displayConsoleRegions)
 import System.Environment (getArgs)
 import System.IO (hPutStrLn, stderr)
 import System.Timeout (timeout)
 import qualified Torrent as T
+import Control.Concurrent (putMVar)
 
 firstSuccessful :: Int -> [IO a] -> IO a
 firstSuccessful deadline = go (1 :: Int)
@@ -96,7 +99,7 @@ main = do
                             (traverse (UTP.newUTP >=> acceptUTPTask pool) utp)
                             (mapM_ cancel)
                             $ \utpTask ->
-                              do
+                              displayConsoleRegions $ do
                                 let tasks = catMaybes [tcpTask, utpTask]
 
                                 port <- case (tcp, utp) of
@@ -138,10 +141,12 @@ main = do
                                           BT.Hybrid f t -> [(f.infoHash, bytesLeft f.files), (t.infoHash, bytesLeft t.files)]
                                       ]
 
+                                sig <- newMVar False
+
                                 -- Magnets
                                 mapM_
                                   ( \(nm, hsh, tra) -> do
-                                      registerTorrent pool hsh M.callback
+                                      registerTorrent pool hsh $ M.callback sig
 
                                       case nm of
                                         Just n ->
@@ -159,7 +164,7 @@ main = do
                                 -- Torrents
                                 mapM_
                                   ( \(nm, hsh, tra) -> do
-                                      registerTorrent pool hsh T.callback
+                                      registerTorrent pool hsh $ T.callback sig
 
                                       putStrLn $ "Getting peers for your torrent \"" ++ show nm ++ "\"."
 
@@ -170,6 +175,8 @@ main = do
                                       pure ()
                                   )
                                   tr
+
+                                putMVar sig True
 
                                 unless (null tasks) (void $ waitAny tasks)
   where
