@@ -1,9 +1,10 @@
 {-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 module Main (main) where
 
 import Control.Concurrent.Async (cancel, waitAny)
-import Control.Exception (bracket, onException)
+import Control.Exception (Handler (..), IOException, bracket, catches, displayException, onException)
 import Control.Monad (unless, void, (>=>))
 import Data.BitTorrent (TorrentV1 (infoHash), TorrentV2 (infoHash))
 import qualified Data.BitTorrent as BT
@@ -19,13 +20,30 @@ import qualified Network.BitTorrent.Tracker as TR
 import qualified Network.BitTorrent.Transport.TCP as TCP
 import qualified Network.BitTorrent.Transport.UTP as UTP
 import Network.BitTorrent.Util (initManager)
+import Network.HTTP.Client (HttpException)
 import Network.PeerPool (acceptTCPTask, acceptUTPTask, newPeerPool, registerTorrent)
-import Network.TrackerSelection (firstSuccessful)
 import Network.Socket (close)
 import qualified System.Args as AG
 import System.Environment (getArgs)
 import System.IO (hPutStrLn, stderr)
+import System.Timeout (timeout)
 import qualified Torrent as T
+
+firstSuccessful :: Int -> [IO a] -> IO a
+firstSuccessful deadline = go (1 :: Int)
+  where
+    go _ [] = fail "There are no viable trackers"
+    go n (action : rest) = do
+      result <-
+        timeout deadline $
+          (Right <$> action)
+            `catches` [ Handler (\(err :: IOException) -> pure (Left (displayException err))),
+                        Handler (\(err :: HttpException) -> pure (Left (displayException err)))
+                      ]
+      case result of
+        Just (Right value) -> pure value
+        Just (Left err) -> putStrLn ("Tracker failed: " ++ err) >> go (n + 1) rest
+        Nothing -> putStrLn "Tracker timed out; trying the next tracker." >> go (n + 1) rest
 
 main :: IO ()
 main = do
@@ -127,10 +145,14 @@ main = do
 
                                       case nm of
                                         Just n ->
-                                          putStrLn $ "Starting magnet \"" ++ n ++ "\"."
-                                        Nothing -> putStrLn "Starting a magnet"
+                                          putStrLn $ "Getting peers for your magnet \"" ++ n ++ "\"."
+                                        Nothing -> putStrLn "Getting peers for a magnet"
 
-                                      selectTracker (catMaybes tra)
+                                      pl <- selectTracker (catMaybes tra)
+
+                                      putStrLn $ "Got some peers (" ++ show (length (TR.peers pl)) ++ "), starting to download."
+
+                                      pure ()
                                   )
                                   mg
 
@@ -139,15 +161,17 @@ main = do
                                   ( \(nm, hsh, tra) -> do
                                       registerTorrent pool hsh T.callback
 
-                                      putStrLn $ "Starting torrent \"" ++ show nm ++ "\"."
+                                      putStrLn $ "Getting peers for your torrent \"" ++ show nm ++ "\"."
 
-                                      selectTracker (catMaybes tra)
+                                      pl <- selectTracker (catMaybes tra)
+
+                                      putStrLn $ "Got some peers (" ++ show (length (TR.peers pl)) ++ "), starting to download."
+
+                                      pure ()
                                   )
                                   tr
 
                                 unless (null tasks) (void $ waitAny tasks)
   where
     bytesLeft files = fromInteger $ min (toInteger (maxBound :: Int)) (sum (map BT.length files))
-    selectTracker trackers = do
-      response <- firstSuccessful 20000000 (hPutStrLn stderr) (map TR.announce trackers)
-      hPutStrLn stderr $ "Tracker succeeded: " ++ show (length (TR.peers response)) ++ " peers returned."
+    selectTracker trackers = firstSuccessful 20000000 (map TR.announce trackers)

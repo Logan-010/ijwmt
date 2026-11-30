@@ -25,7 +25,6 @@ executable ijwmt
     Capabilities
     Magnet
     Network.PeerPool
-    Network.TrackerSelection
     System.Args
     Torrent
 
