@@ -22,8 +22,11 @@ test:
 .PHONY: fmt
 fmt:
 	ormolu app/**/*.hs -i
+	ormolu lib/**/*.hs -i
+	ormolu test/*.hs -i
 	cabal-fmt *.cabal -i
 
 .PHONY: lint
 lint:
-	hlint app/*.hs
+	hlint app/**/*.hs
+	hlint lib/**/*.hs

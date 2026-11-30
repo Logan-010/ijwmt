@@ -11,7 +11,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Network.BitTorrent (PeerStream (..))
 import Network.BitTorrent.Transport.UTP
-import Network.Socket (Socket, SockAddr (..), Family (AF_INET), SocketType (Datagram), defaultProtocol, tupleToHostAddress)
+import Network.Socket (Family (AF_INET), SockAddr (..), Socket, SocketType (Datagram), defaultProtocol, tupleToHostAddress)
 import qualified Network.Socket as NS
 import qualified Network.Socket.ByteString as NSB
 import System.Timeout (timeout)
@@ -20,14 +20,16 @@ import TestSupport
 tests :: [Test]
 tests =
   [ ("uTP: encode network-order fixture", assertEqual (Right fixture) (encodePacket packet)),
-    ("uTP: local port matches bound socket", withSocket $ \sock -> do
+    ( "uTP: local port matches bound socket",
+      withSocket $ \sock -> do
         expected <- NS.socketPort sock
         bracket (newUTPSocket sock) closeUTPSocket $ \manager ->
-          localPort manager >>= assertEqual expected),
+          localPort manager >>= assertEqual expected
+    ),
     ("uTP: decode network-order fixture", assertEqual (Right packet) (decodePacket fixture)),
     ("uTP: extension chain", assertEqual (Right extended) (encodePacket extended >>= decodePacket)),
-    ("uTP: reject invalid encoder extension", assertLeft (encodePacket packet { extensions = [(0, "")] })),
-    ("uTP: reject oversized encoder extension", assertLeft (encodePacket packet { extensions = [(2, BS.replicate 256 0)] })),
+    ("uTP: reject invalid encoder extension", assertLeft (encodePacket packet {extensions = [(0, "")]})),
+    ("uTP: reject oversized encoder extension", assertLeft (encodePacket packet {extensions = [(2, BS.replicate 256 0)]})),
     ("uTP: bidirectional multi-packet stream", bounded streamTest),
     ("uTP: retransmission, exact reads, duplicates and sequence wrap", bounded receiveTest),
     ("uTP: retransmit lost DATA acknowledgement", bounded retransmitTest),
@@ -53,19 +55,19 @@ tests =
     ("uTP: accept backlog is bounded and reusable", bounded backlogTest)
   ]
     ++ [("uTP: reject header truncation " ++ show n, assertLeft (decodePacket (BS.take n fixture))) | n <- [0 .. 19]]
-    ++ [("uTP: reject malformed packet " ++ show raw, assertLeft (raw >>= decodePacket))
+    ++ [ ("uTP: reject malformed packet " ++ show raw, assertLeft (raw >>= decodePacket))
        | raw <-
-            [ Right (BS.cons 0x02 (BS.tail fixture)),
-              Right (BS.cons 0x51 (BS.tail fixture)),
-              Right (BS.take 1 fixture <> BS.singleton 1 <> BS.drop 2 fixture),
-              Right (BS.take 1 fixture <> BS.singleton 1 <> BS.drop 2 fixture <> BS.pack [0, 4, 1]),
-             encodePacket packet { extensions = [(1, "abc")] },
-             encodePacket packet { payload = BS.empty },
-             encodePacket packet { packetType = State }
+           [ Right (BS.cons 0x02 (BS.tail fixture)),
+             Right (BS.cons 0x51 (BS.tail fixture)),
+             Right (BS.take 1 fixture <> BS.singleton 1 <> BS.drop 2 fixture),
+             Right (BS.take 1 fixture <> BS.singleton 1 <> BS.drop 2 fixture <> BS.pack [0, 4, 1]),
+             encodePacket packet {extensions = [(1, "abc")]},
+             encodePacket packet {payload = BS.empty},
+             encodePacket packet {packetType = State}
            ]
        ]
   where
-    extended = packet { extensions = [(1, BS.pack [1, 0, 0, 128]), (42, "unknown")] }
+    extended = packet {extensions = [(1, BS.pack [1, 0, 0, 128]), (42, "unknown")]}
 
 packet :: Packet
 packet = Packet Data 0x1234 0x01020304 0x05060708 0x090a0b0c 0xfffe 0xffff [] "hi"
@@ -117,20 +119,21 @@ streamTest = withUTPSocket $ \server serverSocket -> withUTPSocket $ \client _ -
           rest <- readBytes b (BS.length body - 37)
           assertEqual body (first <> rest)
           sent
-    (do
-      assertEqual BS.empty =<< readBytes sender 0
-      exchange sender receiver bytes
-      exchange receiver sender (BS.reverse bytes)
-      -- A blocked reader must not prevent writes/ACKs in the other direction.
-      withWorker (readBytes sender 4) $ \reply -> do
-        writeBytes sender "ping"
-        assertEqual "ping" =<< readBytes receiver 4
-        writeBytes receiver "pong"
-        assertEqual "pong" =<< reply
-      result <- try (readBytes sender (-1)) :: IO (Either SomeException BS.ByteString)
-      case result of
-        Left _ -> pure ()
-        Right _ -> fail "Accepted a negative read")
+    ( do
+        assertEqual BS.empty =<< readBytes sender 0
+        exchange sender receiver bytes
+        exchange receiver sender (BS.reverse bytes)
+        -- A blocked reader must not prevent writes/ACKs in the other direction.
+        withWorker (readBytes sender 4) $ \reply -> do
+          writeBytes sender "ping"
+          assertEqual "ping" =<< readBytes receiver 4
+          writeBytes receiver "pong"
+          assertEqual "pong" =<< reply
+        result <- try (readBytes sender (-1)) :: IO (Either SomeException BS.ByteString)
+        case result of
+          Left _ -> pure ()
+          Right _ -> fail "Accepted a negative read"
+      )
       `finally` (abortUTP sender >> abortUTP receiver)
 
 -- An independent UDP endpoint supplies headers rather than using our codec for
@@ -143,9 +146,12 @@ withClient use = withSocket $ \server -> withUTPSocket $ \client _ -> do
     syn <- either fail pure (decodePacket raw)
     assertEqual Syn (packetType syn)
     assertEqual (0x41 :: Word) (fromIntegral (BS.head raw))
-    let response = BS.pack [0x21, 0] <> BS.take 2 (BS.drop 2 raw)
-          <> BS.replicate 8 0 <> BS.pack [0, 16, 0, 0, 255, 254]
-          <> BS.take 2 (BS.drop 16 raw)
+    let response =
+          BS.pack [0x21, 0]
+            <> BS.take 2 (BS.drop 2 raw)
+            <> BS.replicate 8 0
+            <> BS.pack [0, 16, 0, 0, 255, 254]
+            <> BS.take 2 (BS.drop 16 raw)
     void (NSB.sendTo server response source)
     stream <- connected
     confirmation <- receiveType server State
@@ -172,16 +178,16 @@ incomingPacket syn = Packet Data (connectionId syn) 0 0 1048576 65535 (sequenceN
 
 receiveTest :: IO ()
 receiveTest = withClient $ \stream sock peer syn -> do
-  let first = (incomingPacket syn) { payload = "abc" }
-      second = first { sequenceNumber = 0, payload = "def" }
+  let first = (incomingPacket syn) {payload = "abc"}
+      second = first {sequenceNumber = 0, payload = "def"}
       sendAck pkt expected = do
         send sock peer pkt
         ack <- receiveType sock State
         assertEqual expected (acknowledgementNumber ack)
   -- Reject a wrong connection ID and malformed packet before valid input.
-  send sock peer first { connectionId = connectionId first + 10, payload = "bad" }
+  send sock peer first {connectionId = connectionId first + 10, payload = "bad"}
   void (NSB.sendTo sock "not a uTP packet" peer)
-  withSocket $ \stranger -> send stranger peer first { payload = "bad" }
+  withSocket $ \stranger -> send stranger peer first {payload = "bad"}
   send sock peer second
   selective <- receiveType sock State
   assertEqual 65534 (acknowledgementNumber selective)
@@ -199,15 +205,18 @@ retransmitTest = withClient $ \stream sock peer syn ->
     retry <- receiveType sock Data
     assertEqual (sequenceNumber first) (sequenceNumber retry)
     assertEqual "payload" (payload retry)
-    send sock peer (incomingPacket syn)
-      { packetType = State,
-        acknowledgementNumber = sequenceNumber retry
-      }
+    send
+      sock
+      peer
+      (incomingPacket syn)
+        { packetType = State,
+          acknowledgementNumber = sequenceNumber retry
+        }
     sent
 
 finishTest :: IO ()
 finishTest = withClient $ \stream sock peer syn -> do
-  let fin = (incomingPacket syn) { packetType = Fin }
+  let fin = (incomingPacket syn) {packetType = Fin}
   send sock peer fin
   ack <- receiveType sock State
   assertEqual 65535 (acknowledgementNumber ack)
@@ -222,17 +231,20 @@ finishTest = withClient $ \stream sock peer syn -> do
     outgoing <- receiveType sock Fin
     retry <- receiveType sock Fin
     assertEqual (sequenceNumber outgoing) (sequenceNumber retry)
-    send sock peer (incomingPacket syn)
-      { packetType = State,
-        acknowledgementNumber = sequenceNumber outgoing
-      }
+    send
+      sock
+      peer
+      (incomingPacket syn)
+        { packetType = State,
+          acknowledgementNumber = sequenceNumber outgoing
+        }
     closed
     closeUTP stream
 
 resetTest :: IO ()
 resetTest = withClient $ \stream sock peer syn ->
   withWorker (readBytes stream 1) $ \readResult -> do
-    send sock peer (incomingPacket syn) { packetType = Reset }
+    send sock peer (incomingPacket syn) {packetType = Reset}
     result <- try readResult :: IO (Either SomeException BS.ByteString)
     case result of
       Left _ -> pure ()
@@ -248,11 +260,14 @@ synRetryTest = withSocket $ \server -> withUTPSocket $ \client _ -> do
     assertEqual Syn (packetType retry)
     assertEqual (connectionId first) (connectionId retry)
     assertEqual (sequenceNumber first) (sequenceNumber retry)
-    send server source (incomingPacket first)
-      { packetType = State,
-        sequenceNumber = 100,
-        acknowledgementNumber = sequenceNumber first
-      }
+    send
+      server
+      source
+      (incomingPacket first)
+        { packetType = State,
+          sequenceNumber = 100,
+          acknowledgementNumber = sequenceNumber first
+        }
     stream <- connected
     abortUTP stream
 
@@ -264,64 +279,79 @@ acceptTest = withUTPSocket $ \server serverSocket -> withSocket $ \client -> do
     send client peer syn
     state <- receiveType client State
     stream <- accepted
-    (do
-      assertEqual 65535 (connectionId state)
-      assertEqual 1 (acknowledgementNumber state)
-      send client peer syn
-      duplicate <- receiveType client State
-      assertEqual (sequenceNumber state) (sequenceNumber duplicate)
-      withWorker (writeBytes stream "hello") $ \sent -> do
-        body <- receiveType client Data
-        assertEqual (sequenceNumber state + 1) (sequenceNumber body)
-        assertEqual 65535 (connectionId body)
+    ( do
+        assertEqual 65535 (connectionId state)
+        assertEqual 1 (acknowledgementNumber state)
         send client peer syn
-          { packetType = State,
-            connectionId = 0,
-            sequenceNumber = 2,
-            acknowledgementNumber = sequenceNumber body
-          }
-        sent) `finally` abortUTP stream
+        duplicate <- receiveType client State
+        assertEqual (sequenceNumber state) (sequenceNumber duplicate)
+        withWorker (writeBytes stream "hello") $ \sent -> do
+          body <- receiveType client Data
+          assertEqual (sequenceNumber state + 1) (sequenceNumber body)
+          assertEqual 65535 (connectionId body)
+          send
+            client
+            peer
+            syn
+              { packetType = State,
+                connectionId = 0,
+                sequenceNumber = 2,
+                acknowledgementNumber = sequenceNumber body
+              }
+          sent
+      )
+      `finally` abortUTP stream
 
 windowTest :: IO ()
 windowTest = withClient $ \stream sock peer syn -> do
-  let state = (incomingPacket syn) { packetType = State, windowSize = 3 }
+  let state = (incomingPacket syn) {packetType = State, windowSize = 3}
   -- A DATA packet synchronizes the receiver with the small advertised window.
-  send sock peer state { packetType = Data, payload = "x" }
+  send sock peer state {packetType = Data, payload = "x"}
   assertEqual "x" =<< readBytes stream 1
   ackNr <- withWorker (writeBytes stream "abcdefgh") $ \sent -> do
-    (chunks, lastSequence) <- foldM (\(parts, _) _ -> do
-      body <- receiveType sock Data
-      assertEqual (if length parts == 2 then 2 else 3) (BS.length (payload body))
-      send sock peer state { acknowledgementNumber = sequenceNumber body }
-      pure (parts ++ [payload body], sequenceNumber body)) ([], sequenceNumber syn) [1 :: Int .. 3]
+    (chunks, lastSequence) <-
+      foldM
+        ( \(parts, _) _ -> do
+            body <- receiveType sock Data
+            assertEqual (if length parts == 2 then 2 else 3) (BS.length (payload body))
+            send sock peer state {acknowledgementNumber = sequenceNumber body}
+            pure (parts ++ [payload body], sequenceNumber body)
+        )
+        ([], sequenceNumber syn)
+        [1 :: Int .. 3]
     assertEqual "abcdefgh" (BS.concat chunks)
     sent
     pure lastSequence
   -- A zero-window peer must still be probed, so a lost window update cannot
   -- deadlock the stream indefinitely.
-  send sock peer state { packetType = Data, sequenceNumber = 0, payload = "x", windowSize = 0, acknowledgementNumber = ackNr }
+  send sock peer state {packetType = Data, sequenceNumber = 0, payload = "x", windowSize = 0, acknowledgementNumber = ackNr}
   assertEqual "x" =<< readBytes stream 1
   withWorker (writeBytes stream "zyx") $ \sent -> do
     probe <- receiveType sock Data
     assertEqual "z" (payload probe)
-    send sock peer state { acknowledgementNumber = sequenceNumber probe, windowSize = 0 }
+    send sock peer state {acknowledgementNumber = sequenceNumber probe, windowSize = 0}
     early <- timeout 100000 (receiveType sock Data)
     assertEqual Nothing early
-    send sock peer state { acknowledgementNumber = sequenceNumber probe }
+    send sock peer state {acknowledgementNumber = sequenceNumber probe}
     rest <- receiveType sock Data
     assertEqual "yx" (payload rest)
-    send sock peer state { acknowledgementNumber = sequenceNumber rest }
+    send sock peer state {acknowledgementNumber = sequenceNumber rest}
     sent
 
 receiveWindowTest :: IO ()
 receiveWindowTest = withClient $ \stream sock peer syn -> do
-  let body = (incomingPacket syn) { payload = BS.replicate 32768 42 }
-  next <- foldM (\seqNr _ -> do
-    send sock peer body { sequenceNumber = seqNr }
-    ack <- receiveType sock State
-    assertEqual seqNr (acknowledgementNumber ack)
-    pure (seqNr + 1)) 65535 [1 :: Int .. 32]
-  let extra = body { sequenceNumber = next, payload = "x" }
+  let body = (incomingPacket syn) {payload = BS.replicate 32768 42}
+  next <-
+    foldM
+      ( \seqNr _ -> do
+          send sock peer body {sequenceNumber = seqNr}
+          ack <- receiveType sock State
+          assertEqual seqNr (acknowledgementNumber ack)
+          pure (seqNr + 1)
+      )
+      65535
+      [1 :: Int .. 32]
+  let extra = body {sequenceNumber = next, payload = "x"}
   send sock peer extra
   full <- receiveType sock State
   assertEqual 0 (windowSize full)
@@ -403,16 +433,23 @@ equalIdsTest = withUTPSocket $ \server serverSocket -> withSocket $ \a -> withSo
         send sock peer syn
         state <- receiveType sock State
         accepted <- acceptUTP server
-        send sock peer syn
-          { packetType = Data, connectionId = 0, sequenceNumber = 2,
-            acknowledgementNumber = sequenceNumber state, payload = if sock == a then "a" else "b" }
+        send
+          sock
+          peer
+          syn
+            { packetType = Data,
+              connectionId = 0,
+              sequenceNumber = 2,
+              acknowledgementNumber = sequenceNumber state,
+              payload = if sock == a then "a" else "b"
+            }
         pure accepted
   first <- open a
   second <- open b
   assertEqual "a" =<< readBytes first 1
   assertEqual "b" =<< readBytes second 1
   abortUTP first
-  send b peer syn { packetType = Data, connectionId = 0, sequenceNumber = 3, payload = "c" }
+  send b peer syn {packetType = Data, connectionId = 0, sequenceNumber = 3, payload = "c"}
   assertEqual "c" =<< readBytes second 1
   abortUTP second
 
@@ -435,8 +472,15 @@ socketCloseTest = withUTPManager $ \manager server serverSocket -> withUTPSocket
 selectiveRecoveryTest :: IO ()
 selectiveRecoveryTest = withClient $ \stream sock peer syn ->
   withWorker (writeBytes stream (BS.concat (replicate 200 (BS.pack [0 .. 255])))) $ \_ -> do
-    let ack seqNr exts = send sock peer (incomingPacket syn)
-          { packetType = State, acknowledgementNumber = seqNr, extensions = exts }
+    let ack seqNr exts =
+          send
+            sock
+            peer
+            (incomingPacket syn)
+              { packetType = State,
+                acknowledgementNumber = seqNr,
+                extensions = exts
+              }
         batch count = forM [1 :: Int .. count] (const (receiveType sock Data))
     first <- receiveType sock Data
     second <- receiveType sock Data
@@ -459,10 +503,12 @@ selectiveRecoveryTest = withClient $ \stream sock peer syn ->
     -- There may be newly permitted data before the timeout retry.
     let waitRetry = do
           next <- receiveType sock Data
-          if sequenceNumber next == sequenceNumber hole then pure () else do
-            forM_ later $ \sacked ->
-              if sequenceNumber next == sequenceNumber sacked then fail "Retransmitted a SACKed packet" else pure ()
-            waitRetry
+          if sequenceNumber next == sequenceNumber hole
+            then pure ()
+            else do
+              forM_ later $ \sacked ->
+                if sequenceNumber next == sequenceNumber sacked then fail "Retransmitted a SACKed packet" else pure ()
+              waitRetry
     waitRetry
     abortUTP stream
 
@@ -470,18 +516,32 @@ invalidAckTest :: IO ()
 invalidAckTest = withClient $ \stream sock peer syn ->
   withWorker (writeBytes stream "payload") $ \sent -> do
     body <- receiveType sock Data
-    send sock peer (incomingPacket syn)
-      { packetType = State, acknowledgementNumber = sequenceNumber body + 100 }
+    send
+      sock
+      peer
+      (incomingPacket syn)
+        { packetType = State,
+          acknowledgementNumber = sequenceNumber body + 100
+        }
     early <- timeout 100000 sent
     assertEqual Nothing early
-    send sock peer (incomingPacket syn)
-      { packetType = State, acknowledgementNumber = sequenceNumber body }
+    send
+      sock
+      peer
+      (incomingPacket syn)
+        { packetType = State,
+          acknowledgementNumber = sequenceNumber body
+        }
     sent
 
 reorderedFinTest :: IO ()
 reorderedFinTest = withClient $ \stream sock peer syn -> do
-  let packetAt seqNr kind body = (incomingPacket syn)
-        { sequenceNumber = seqNr, packetType = kind, payload = body }
+  let packetAt seqNr kind body =
+        (incomingPacket syn)
+          { sequenceNumber = seqNr,
+            packetType = kind,
+            payload = body
+          }
   send sock peer (packetAt 1 Fin BS.empty)
   finAck <- receiveType sock State
   assertEqual 65534 (acknowledgementNumber finAck)
@@ -502,8 +562,14 @@ congestionTest = withClient $ \stream sock peer syn ->
     let roundTrip (count, delay) = do
           packets <- forM [1 :: Int .. count] (const (receiveType sock Data))
           let ackNr = foldl (\_ pkt -> sequenceNumber pkt) (sequenceNumber syn) packets
-          send sock peer (incomingPacket syn)
-            { packetType = State, acknowledgementNumber = ackNr, timestampDifference = delay }
+          send
+            sock
+            peer
+            (incomingPacket syn)
+              { packetType = State,
+                acknowledgementNumber = ackNr,
+                timestampDifference = delay
+              }
     -- Grow 2 -> 3 -> 4 -> 5 MTUs, then exhaust the three-sample delay filter.
     mapM_ roundTrip [(2, 1000000), (3, 2000000), (4, 2000000), (5, 2000000)]
     early <- timeout 100000 (receiveType sock Data)
@@ -516,9 +582,14 @@ echoedResetTest :: IO ()
 echoedResetTest = withClient $ \stream sock peer syn ->
   withWorker (writeBytes stream "reset me") $ \sent -> do
     body <- receiveType sock Data
-    send sock peer (incomingPacket syn)
-      { packetType = Reset, connectionId = connectionId body,
-        acknowledgementNumber = sequenceNumber body }
+    send
+      sock
+      peer
+      (incomingPacket syn)
+        { packetType = Reset,
+          connectionId = connectionId body,
+          acknowledgementNumber = sequenceNumber body
+        }
     assertIOFailure sent
 
 slowPeerTest :: IO ()
@@ -565,12 +636,13 @@ lossyTransferTest = withUTPSocket $ \server serverSocket -> withUTPSocket $ \cli
                       forward target raw
                       forward oldTarget old
                       loop (Map.delete source held) (Set.insert source swapped) dropped count
-                  else if count `mod` (11 :: Int) == 0 && not (Set.member key dropped)
-                    then loop held swapped (Set.insert key dropped) (count + 1)
-                    else do
-                      forward target raw
-                      if count `mod` 7 == 0 then forward target raw else pure ()
-                      loop held swapped dropped (count + 1)
+                  else
+                    if count `mod` (11 :: Int) == 0 && not (Set.member key dropped)
+                      then loop held swapped (Set.insert key dropped) (count + 1)
+                      else do
+                        forward target raw
+                        if count `mod` 7 == 0 then forward target raw else pure ()
+                        loop held swapped dropped (count + 1)
               _ -> forward target raw >> loop held swapped dropped count
   withWorker (loop Map.empty Set.empty Set.empty 1) $ \_ -> do
     sender <- connectUTP client proxyAddress
@@ -599,13 +671,20 @@ cancelledConnectTest = withUTPSocket $ \manager local -> withSocket $ \remote ->
     void (receiveType remote Reset)
     -- Reuse the old receive route for a passive connection. A stale active
     -- route or reservation would swallow/reject this SYN.
-    let incomingSyn = syn { connectionId = connectionId syn - 1 }
+    let incomingSyn = syn {connectionId = connectionId syn - 1}
     send remote localAddress incomingSyn
     state <- receiveType remote State
     accepted <- acceptUTP manager
-    send remote localAddress incomingSyn
-      { packetType = Data, connectionId = connectionId syn, sequenceNumber = 2,
-        acknowledgementNumber = sequenceNumber state, payload = "usable" }
+    send
+      remote
+      localAddress
+      incomingSyn
+        { packetType = Data,
+          connectionId = connectionId syn,
+          sequenceNumber = 2,
+          acknowledgementNumber = sequenceNumber state,
+          payload = "usable"
+        }
     assertEqual "usable" =<< readBytes accepted 6
     abortUTP accepted
 

@@ -19,13 +19,14 @@ tests =
        | (raw, value) <- examples,
          suffix <- ["junk", "i42e", BS.pack [0, 128, 255]]
        ]
-    ++ [ ("bencode: decode concatenated values", do
-            let first = encode (BInt 42)
-                second = encode (BString "spam")
-                input = first <> second
-            assertEqual (Right (DecodeResult (BString "spam") (BS.length second))) $ do
-              result <- decodeOne input
-              decodeOne (BS.drop (bytesConsumed result) input)
+    ++ [ ( "bencode: decode concatenated values",
+           do
+             let first = encode (BInt 42)
+                 second = encode (BString "spam")
+                 input = first <> second
+             assertEqual (Right (DecodeResult (BString "spam") (BS.length second))) $ do
+               result <- decodeOne input
+               decodeOne (BS.drop (bytesConsumed result) input)
          )
        ]
     ++ [ ("bencode: encode " ++ show value, assertEqual raw (encode value))
@@ -37,9 +38,10 @@ tests =
     ++ [ ("bencode: reject trailing data " ++ show raw, assertLeft (decode raw))
        | raw <- ["i1ejunk", "0:0:", "lee"]
        ]
-    ++ [ ("bencode: reject " ++ show raw, do
-            assertLeft (decodeOne raw)
-            assertLeft (decode raw)
+    ++ [ ( "bencode: reject " ++ show raw,
+           do
+             assertLeft (decodeOne raw)
+             assertLeft (decode raw)
          )
        | raw <-
            [ "",
@@ -62,7 +64,7 @@ tests =
              "li1e",
              "d",
              "d1:a",
-              "di1ei2ee"
+             "di1ei2ee"
            ]
        ]
   where

@@ -1,17 +1,18 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedStrings #-}
 
-module Data.BitTorrent (decode, Torrent (..), FileAttributes (..), TorrentFile (..), TorrentV1 (..), TorrentV2 (..), TorrentVersion (..)) where
+module Data.BitTorrent (decode, decodeInfo, Torrent (..), FileAttributes (..), TorrentFile (..), TorrentV1 (..), TorrentV2 (..), TorrentVersion (..)) where
 
 import Control.Monad (unless, when)
 import qualified Crypto.Hash.SHA1 as SHA1
 import qualified Crypto.Hash.SHA256 as SHA256
 import Data.BitTorrent.Bencode (BencodeValue (..), encode)
+import qualified Data.BitTorrent.Bencode as Bencode
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
@@ -72,7 +73,15 @@ data Torrent = Torrent
   deriving (Show, Eq)
 
 decode :: BencodeValue -> Either String Torrent
-decode d = do
+decode = decodeWith Nothing
+
+decodeInfo :: ByteString -> Either String Torrent
+decodeInfo raw = do
+  info <- Bencode.decode raw
+  decodeWith (Just raw) (BDict (Map.singleton "info" info))
+
+decodeWith :: Maybe ByteString -> BencodeValue -> Either String Torrent
+decodeWith rawInfo d = do
   top <- dictionary d
   infoValue <- required "info" top
   info <- dictionary infoValue
@@ -89,7 +98,7 @@ decode d = do
   isPrivate <- maybe (Right False) privateFlag (Map.lookup "private" info)
   torrentSource <- optional "source" text info
   metaVersion <- optional "meta version" integer info
-  let encodedInfo = encode infoValue
+  let encodedInfo = fromMaybe (encode infoValue) rawInfo
       v1 = parseV1 torrentName size encodedInfo info
       v2 = parseV2 size encodedInfo top info
   torrentVersion <- case metaVersion of
@@ -265,7 +274,7 @@ decode d = do
       torrentFiles <- walkTree [] tree
       when (null torrentFiles) (Left "File tree must not be empty")
       layers <- maybe (Right Map.empty) parseLayers (Map.lookup "piece layers" top)
-      mapM_ (validateLayer size layers) torrentFiles
+      when (isNothing rawInfo) $ mapM_ (validateLayer size layers) torrentFiles
       pure
         TorrentV2
           { infoHash = SHA256.hash encodedInfo,

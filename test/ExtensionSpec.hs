@@ -9,15 +9,18 @@ import TestSupport
 
 tests :: [Test]
 tests =
-  [ ("extension handshake: advertise ut_metadata", assertEqual enabled (encodeHandshake [Metadata])),
+  [ ("extension handshake: advertise ut_metadata", assertEqual enabled (encodeHandshake [Metadata 16384])),
     ("extension handshake: disable ut_metadata", assertEqual disabled (encodeHandshake [])),
-    ("extension handshake: duplicate capabilities", assertEqual enabled (encodeHandshake [Metadata, Metadata])),
-    ("extension handshake: decode enabled", assertEqual (Just [(Metadata, 1)]) (decodeHandshake enabled)),
-    ("extension handshake: decode disabled", assertEqual (Just [(Metadata, 0)]) (decodeHandshake disabled)),
-    ("extension handshake: remote extension ID", assertEqual (Just [(Metadata, 7)]) (decodeHandshake "d1:md11:ut_metadatai7eee")),
+    ("extension handshake: duplicate capabilities", assertEqual enabled (encodeHandshake [Metadata 16384, Metadata 32768])),
+    ("extension handshake: decode enabled", assertEqual (Just [(Metadata 16384, 1)]) (decodeHandshake "d1:md11:ut_metadatai1ee13:metadata_sizei16384ee")),
+    ("extension handshake: decode disabled", assertEqual (Just [(Metadata 0, 0)]) (decodeHandshake "d1:md11:ut_metadatai0ee13:metadata_sizei0ee")),
+    ("extension handshake: remote extension ID", assertEqual (Just [(Metadata 32768, 7)]) (decodeHandshake "d1:md11:ut_metadatai7ee13:metadata_sizei32768ee")),
+    ("extension handshake: ignore metadata without size", assertEqual (Just []) (decodeHandshake enabled)),
+    ("extension handshake: disabled metadata without size", assertEqual (Just []) (decodeHandshake disabled)),
+    ("extension handshake: ignore metadata with invalid size", assertEqual (Just []) (decodeHandshake "d1:md11:ut_metadatai1ee13:metadata_size1:xe")),
     ("extension handshake: ignore unknown capabilities", assertEqual (Just []) (decodeHandshake "d1:md7:unknowni2eee")),
     ("extension handshake: empty capabilities", assertEqual (Just []) (decodeHandshake "d1:mdee")),
-    ("ut_metadata: ignore unknown header fields", assertEqual (Just (UtMetadata (Request 2))) (decode "d5:extrai9e8:msg_typei0e5:piecei2ee"))
+    ("ut_metadata: ignore unknown header fields", assertEqual (Just (UtMetadata (UtMetaRequest 2))) (decode "d5:extrai9e8:msg_typei0e5:piecei2ee"))
   ]
     ++ [ ("extension handshake: reject " ++ show raw, assertEqual Nothing (decodeHandshake raw))
        | raw <- ["", "d", "le", "de", "d1:mi1ee", enabled <> "x"]
@@ -59,14 +62,14 @@ tests =
 
 messages :: [(Message, ByteString)]
 messages =
-  [ (UtMetadata (Request 0), "d8:msg_typei0e5:piecei0ee"),
-    (UtMetadata (Request 42), "d8:msg_typei0e5:piecei42ee"),
-    (UtMetadata (Reject 0), "d8:msg_typei2e5:piecei0ee"),
-    (UtMetadata (Reject 42), "d8:msg_typei2e5:piecei42ee"),
-    (UtMetadata (Data 0 ""), "d8:msg_typei1e5:piecei0e10:total_sizei0ee"),
-    (UtMetadata (Data 2 "spam"), "d8:msg_typei1e5:piecei2e10:total_sizei4eespam"),
-    (UtMetadata (Data 1 binary), "d8:msg_typei1e5:piecei1e10:total_sizei6ee" <> binary),
-    (UtMetadata (Data 0 block), "d8:msg_typei1e5:piecei0e10:total_sizei16384ee" <> block)
+  [ (UtMetadata (UtMetaRequest 0), "d8:msg_typei0e5:piecei0ee"),
+    (UtMetadata (UtMetaRequest 42), "d8:msg_typei0e5:piecei42ee"),
+    (UtMetadata (UtMetaReject 0), "d8:msg_typei2e5:piecei0ee"),
+    (UtMetadata (UtMetaReject 42), "d8:msg_typei2e5:piecei42ee"),
+    (UtMetadata (UtMetaData 0 ""), "d8:msg_typei1e5:piecei0e10:total_sizei0ee"),
+    (UtMetadata (UtMetaData 2 "spam"), "d8:msg_typei1e5:piecei2e10:total_sizei4eespam"),
+    (UtMetadata (UtMetaData 1 binary), "d8:msg_typei1e5:piecei1e10:total_sizei6ee" <> binary),
+    (UtMetadata (UtMetaData 0 block), "d8:msg_typei1e5:piecei0e10:total_sizei16384ee" <> block)
   ]
   where
     binary = BS.pack [0, 128, 255, 100, 101, 105]

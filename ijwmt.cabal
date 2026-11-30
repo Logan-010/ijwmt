@@ -32,10 +32,11 @@ executable ijwmt
   build-depends:
     , ascii-progress
     , async
-    , base             >=4.20.2.0 && <4.22
+    , base               >=4.20.2.0 && <4.22
     , bytestring
     , containers
     , cryptohash-sha1
+    , cryptohash-sha256
     , http-client
     , ijwmt
     , network
@@ -106,6 +107,7 @@ test-suite ijwmt-test
     Data.BitTorrent.Magnet
     Data.BitTorrent.Wire
     ExtensionSpec
+    Magnet
     MagnetSpec
     MSESpec
     Network.BitTorrent
@@ -122,13 +124,11 @@ test-suite ijwmt-test
     Network.BitTorrent.Util
     Network.BitTorrent.Wire
     Network.PeerPool
-    Network.TrackerSelection
     PeerPoolSpec
     System.Args
     TestSupport
     TorrentSpec
     TrackerHTTPSpec
-    TrackerSelectionSpec
     TrackerUDPSpec
     UTPSpec
     WireSpec

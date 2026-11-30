@@ -24,26 +24,30 @@ tests =
   [ ("UDP IPv4 packet layout and peers", successful AF_INET peers4 expected4),
     ("UDP IPv6 packet layout and peers", successful AF_INET6 peers6 expected6),
     ("UDP empty peer list", successful AF_INET "" []),
-    ("UDP v2 infohash is truncated by new", withTracker AF_INET (\tid -> response tid "") $ \req -> do
+    ( "UDP v2 infohash is truncated by new",
+      withTracker AF_INET (\tid -> response tid "") $ \req -> do
         manager <- initManager
         let url = URL (Absolute (UDP.host req)) "announce" []
         case Tracker.new manager url (UDP.infoHash req <> BS.replicate 12 3) (UDP.peer req) 51413 3 1 2 Started True (-1) of
           Nothing -> fail "UDP URL rejected"
-          Just tracker -> Tracker.announce tracker >>= assertEqual (TrackerResponse 1800 (Just 7) (Just 11) [])),
+          Just tracker -> Tracker.announce tracker >>= assertEqual (TrackerResponse 1800 (Just 7) (Just 11) [])
+    ),
     ("UDP tracker errors", rejected (\tid -> word 3 <> tid <> "not registered")),
     ("UDP short announce", rejected (\tid -> word 1 <> tid)),
     ("UDP malformed compact peers", rejected (\tid -> response tid "x")),
     ("UDP unexpected action", rejected (\tid -> word 2 <> tid)),
-    ("UDP tries a working endpoint when the first endpoint is silent",
+    ( "UDP tries a working endpoint when the first endpoint is silent",
       withTracker AF_INET (\tid -> response tid "") $ \req ->
         bracket (socket AF_INET Datagram defaultProtocol) close $ \silent -> do
           bind silent (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
           blackhole <- getSocketName silent
           addresses <- getAddrInfo (Just defaultHints {addrSocketType = Datagram}) (Just "127.0.0.1") (Just (show (maybe 0 id (port (UDP.host req)))))
           case addresses of
-            working : _ -> UDP.announceWithAddresses req [working {addrAddress = blackhole}, working]
-              >>= assertEqual (TrackerResponse 1800 (Just 7) (Just 11) [])
-            [] -> fail "No loopback endpoint"),
+            working : _ ->
+              UDP.announceWithAddresses req [working {addrAddress = blackhole}, working]
+                >>= assertEqual (TrackerResponse 1800 (Just 7) (Just 11) [])
+            [] -> fail "No loopback endpoint"
+    ),
     ( "UDP retries a dropped connect request",
       withTrackerDropping True AF_INET (\tid -> response tid "") $ \req ->
         UDP.announce req >>= assertEqual (TrackerResponse 1800 (Just 7) (Just 11) [])

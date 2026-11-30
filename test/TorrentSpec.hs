@@ -10,6 +10,7 @@ import qualified Data.BitTorrent.Bencode as Bencode
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
+import qualified Magnet as Metadata
 import Network.URL (URL, importURL)
 import TestSupport
 
@@ -22,6 +23,10 @@ tests =
     ("torrent: v2 nested tree and empty file", assertEqual (Right (expected (V2 (v2 nestedInfo [nestedFile] Map.empty)))) (parse nestedInfo [])),
     ("torrent: v2 piece layers", assertEqual (Right (expected (V2 (v2 layeredInfo [largeFile] layers)))) (parse layeredInfo layerFields)),
     ("torrent: hybrid", assertEqual (Right (expected (Hybrid (v1 hybridInfo [file] True) (v2 hybridInfo [v2File] Map.empty)))) (parse hybridInfo [])),
+    ("metadata: v1 info dictionary", assertEqual (parse singleInfo []) (decodeInfo (Bencode.encode singleInfo))),
+    ("metadata: v2 info without piece layers", assertEqual (Right (expected (V2 (v2 layeredInfo [largeFile] Map.empty)))) (decodeInfo (Bencode.encode layeredInfo))),
+    ("metadata: hybrid info without piece layers", assertEqual (Right (expected (Hybrid largeHybridV1 (v2 largeHybridInfo [largeFile] Map.empty)))) (decodeInfo (Bencode.encode largeHybridInfo))),
+    ("metadata: preserve original info bytes", rawInfoTest),
     ("torrent: optional metadata", metadataTest),
     ( "torrent: single web seed",
       do
@@ -43,6 +48,25 @@ tests =
         assertEqual (version first) (version second)
     )
   ]
+    ++ [ ("metadata: verify " ++ label, assertEqual (decodeInfo raw) (Metadata.decodeMetadata (hash raw) raw))
+       | (label, info, hash) <- [("v1", singleInfo, SHA1.hash), ("v2", layeredInfo, SHA256.hash), ("hybrid v1", largeHybridInfo, SHA1.hash), ("hybrid v2", largeHybridInfo, SHA256.hash)],
+         let raw = Bencode.encode info
+       ]
+    ++ [ ("metadata: reject " ++ label, assertLeft (Metadata.decodeMetadata hash raw))
+       | (label, hash, raw) <-
+           [ ("invalid hash length", BS.replicate 21 0, Bencode.encode singleInfo),
+             ("v1 hash mismatch", BS.replicate 20 0, Bencode.encode singleInfo),
+             ("v2 hash mismatch", BS.replicate 32 0, Bencode.encode layeredInfo),
+             ("v1 hash for v2-only metadata", SHA1.hash (Bencode.encode layeredInfo), Bencode.encode layeredInfo),
+             ("v2 hash for v1-only metadata", SHA256.hash (Bencode.encode singleInfo), Bencode.encode singleInfo),
+             ("malformed info", SHA1.hash "bad", "bad")
+           ]
+       ]
+    ++ [ ("metadata: reject invalid info " ++ label, assertLeft (decodeInfo (Bencode.encode info)))
+       | (label, info, top) <- invalid,
+         null top,
+         label /= "missing piece layer"
+       ]
     ++ [ ("torrent: reject " ++ label, assertLeft (parse info top))
        | (label, info, top) <- invalid
        ]
@@ -66,6 +90,17 @@ tests =
     layers = Map.singleton root layerHashes
     layerFields = [("piece layers", dict [(root, BString (BS.concat layerHashes))])]
     hybridInfo = set "pieces" (BString pieceHash) (set "length" (BInt 3) v2Info)
+    largeHybridInfo = set "pieces" (BString (pieceHash <> pieceHash)) (set "length" (BInt 16385) layeredInfo)
+    largeV1File = TorrentFile ["sample"] 16385 noAttributes Nothing Nothing Nothing
+    largeHybridV1 = TorrentV1 (SHA1.hash (Bencode.encode largeHybridInfo)) [pieceHash, pieceHash] [largeV1File] True
+
+    rawInfoTest = do
+      -- Valid bencode with a different dictionary order than the encoder uses.
+      let raw = "d4:name6:sample6:lengthi3e12:piece lengthi16384e6:pieces20:" <> pieceHash <> "e"
+      torrent <- either fail pure (Metadata.decodeMetadata (SHA1.hash raw) raw)
+      case version torrent of
+        V1 (TorrentV1 hash _ _ _) -> assertEqual (SHA1.hash raw) hash
+        other -> fail ("Unexpected version: " ++ show other)
 
     metadataTest = do
       let info = set "source" (BString "source") (set "private" (BInt 1) singleInfo)
