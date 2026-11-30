@@ -2,7 +2,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
-module Network.PeerPool (PeerPool, newPeerPool, registerTorrent, unregisterTorrent, connectToPeer, acceptTCPTask, acceptUTPTask) where
+module Network.PeerPool (PeerPool, PeerHandler, newPeerPool, registerTorrent, unregisterTorrent, connectToPeer, acceptTCPTask, acceptUTPTask) where
 
 import Capabilities (reserved)
 import Control.Concurrent.Async (Async, async)
