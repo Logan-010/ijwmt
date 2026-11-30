@@ -1,7 +1,8 @@
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 
-module Magnet (callback, newMeta, decodeMetadata) where
+module Magnet (callback, newState) where
 
 import Control.Concurrent
   ( MVar,
@@ -23,11 +24,6 @@ import Data.Maybe (catMaybes)
 import qualified Network.BitTorrent.Wire as WN
 import Network.PeerPool (PeerHandler)
 
-newtype Meta = Meta (MVar (Either [Maybe ByteString] TR.Torrent))
-
-newMeta :: IO Meta
-newMeta = Meta <$> newMVar (Left [])
-
 decodeMetadata :: ByteString -> ByteString -> Either String TR.Torrent
 decodeMetadata expectedHash raw = do
   actualHash <- case BS.length expectedHash of
@@ -43,8 +39,17 @@ decodeMetadata expectedHash raw = do
         (32, TR.V1 _) -> Left "V2 infohash requires v2 or hybrid metadata"
         _ -> Right torrent
 
-callback :: MVar Bool -> ByteString -> Meta -> PeerHandler
-callback sig infoHash (Meta meta) stream = do
+data MagnetState = MagnetState
+  { sig :: MVar Bool,
+    infoHash :: ByteString,
+    meta :: MVar (Either [Maybe ByteString] TR.Torrent)
+  }
+
+newState :: MVar Bool -> ByteString -> IO MagnetState
+newState sig infoHash = MagnetState sig infoHash <$> newMVar (Left [])
+
+callback :: MagnetState -> PeerHandler
+callback MagnetState {sig, infoHash, meta} stream = do
   let wait = readMVar sig >>= \s -> threadDelay 10000 >> unless s wait
   wait
 

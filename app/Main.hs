@@ -146,8 +146,8 @@ main = do
                                 -- Magnets
                                 mapM_
                                   ( \(nm, hsh, tra) -> do
-                                      meta <- M.newMeta
-                                      registerTorrent pool hsh $ M.callback sig hsh meta
+                                      state <- M.newState sig hsh
+                                      registerTorrent pool hsh $ M.callback state
 
                                       case nm of
                                         Just n ->
