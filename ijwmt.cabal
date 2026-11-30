@@ -25,6 +25,7 @@ executable ijwmt
     Capabilities
     Magnet
     Network.PeerPool
+    Network.TrackerSelection
     System.Args
     Torrent
 
@@ -34,6 +35,7 @@ executable ijwmt
     , bytestring
     , containers
     , cryptohash-sha1
+    , http-client
     , ijwmt
     , network
     , stm
@@ -67,6 +69,7 @@ library
     Network.BitTorrent.Transport.UTP.Packet
 
   build-depends:
+    , async
     , base               >=4.20.2.0 && <4.22
     , base16-bytestring
     , base32
@@ -118,11 +121,13 @@ test-suite ijwmt-test
     Network.BitTorrent.Util
     Network.BitTorrent.Wire
     Network.PeerPool
+    Network.TrackerSelection
     PeerPoolSpec
     System.Args
     TestSupport
     TorrentSpec
     TrackerHTTPSpec
+    TrackerSelectionSpec
     TrackerUDPSpec
     UTPSpec
     WireSpec

@@ -1,6 +1,7 @@
-module Network.BitTorrent.Tracker.UDP (TrackerRequestData (..), announce) where
+module Network.BitTorrent.Tracker.UDP (TrackerRequestData (..), announce, announceWithAddresses) where
 
-import Control.Exception (bracket)
+import Control.Concurrent.Async (async, cancel, waitAnyCatch)
+import Control.Exception (IOException, bracket, fromException, throwIO)
 import Control.Monad (unless)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -93,9 +94,30 @@ announce req = do
         '[' : rest | not (null rest) && last rest == ']' -> init rest
         _ -> name
   addresses <- getAddrInfo (Just defaultHints {addrSocketType = Datagram}) (Just hostname) (Just (show trackerPort))
+  announceWithAddresses req addresses
+
+announceWithAddresses :: TrackerRequestData -> [AddrInfo] -> IO TrackerResponse
+announceWithAddresses req addresses =
   case filter (\address -> addrFamily address `elem` [AF_INET, AF_INET6]) addresses of
     [] -> fail "No UDP tracker address found"
-    address : _ -> bracket (socket (addrFamily address) Datagram (addrProtocol address)) close $ \sock -> do
+    endpoints -> start endpoints []
+  where
+    start [] workers = await workers
+    start (address : rest) workers =
+      bracket (async (announceAddress req address)) cancel $ \worker -> start rest (worker : workers)
+    await workers = do
+      (worker, result) <- waitAnyCatch workers
+      case result of
+        Right response -> pure response
+        Left err -> case fromException err :: Maybe IOException of
+          Nothing -> throwIO err
+          Just _ -> case filter (/= worker) workers of
+            [] -> throwIO err
+            remaining -> await remaining
+
+announceAddress :: TrackerRequestData -> AddrInfo -> IO TrackerResponse
+announceAddress req address =
+  bracket (socket (addrFamily address) Datagram (addrProtocol address)) close $ \sock -> do
       connect sock (addrAddress address)
       connectTid <- randomWord
       announceTid <- randomWord

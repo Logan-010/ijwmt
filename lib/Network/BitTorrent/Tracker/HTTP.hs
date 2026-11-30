@@ -8,8 +8,8 @@ import Data.Char (toLower)
 import qualified Data.Map as Map
 import Network.BitTorrent.Tracker.Types (Event (..), Peer (Peer), TrackerResponse (TrackerResponse))
 import Network.BitTorrent.Tracker.Util (compactIPv4, compactIPv6, compactPeers, failure)
-import Network.HTTP.Client (Manager, httpLbs, parseRequest, responseBody)
-import Network.HTTP.Types (urlEncode)
+import Network.HTTP.Client (Manager, Request (queryString, checkResponse), httpLbs, parseRequest, responseBody, throwErrorStatusCodes)
+import Network.HTTP.Types (renderQuery)
 import Network.Socket (AddrInfo (..), AddrInfoFlag (..), PortNumber, SocketType (Stream), defaultHints, getAddrInfo)
 import Network.URL (URL (url_params), exportURL)
 
@@ -69,20 +69,23 @@ decode body = do
 encode :: URL -> ByteString -> ByteString -> PortNumber -> Int -> Int -> Int -> Event -> Bool -> Int -> URL
 encode base infoHash peerId port uploaded downloaded left event compact numwant =
   let params =
-        [ ("info_hash", BS.unpack $ urlEncode False $ BS.take 20 infoHash),
-          ("peer_id", BS.unpack $ urlEncode False peerId),
+        [ ("info_hash", BS.unpack $ BS.take 20 infoHash),
+          ("peer_id", BS.unpack peerId),
           ("port", show port),
           ("uploaded", show uploaded),
           ("downloaded", show downloaded),
           ("left", show left),
-          ("event", map toLower $ show event),
           ("compact", if compact then "1" else "0"),
           ("numwant", show numwant)
-        ]
-   in base {url_params = params}
+        ] ++ [("event", map toLower $ show event) | event /= None]
+      reserved = "event" : map fst params
+   in base {url_params = filter ((`notElem` reserved) . fst) (url_params base) ++ params}
 
 announce :: Manager -> URL -> IO TrackerResponse
 announce manager url = do
-  req <- parseRequest $ exportURL url
-  res <- httpLbs req manager
+  req <- parseRequest $ exportURL (url {url_params = []})
+  -- Network.URL exports Strings as UTF-8. Tracker hashes are arbitrary bytes,
+  -- not text: render the raw query bytes once using http-types instead.
+  let query = renderQuery True [(BS.pack key, Just (BS.pack value)) | (key, value) <- url_params url]
+  res <- httpLbs (req {queryString = query, checkResponse = throwErrorStatusCodes}) manager
   decode $ LBS.toStrict $ responseBody res

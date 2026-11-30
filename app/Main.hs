@@ -1,11 +1,9 @@
-{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedRecordDot #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 
 module Main (main) where
 
 import Control.Concurrent.Async (cancel, waitAny)
-import Control.Exception (bracket, onException, try)
+import Control.Exception (bracket, onException)
 import Control.Monad (unless, void, (>=>))
 import Data.BitTorrent (TorrentV1 (infoHash), TorrentV2 (infoHash))
 import qualified Data.BitTorrent as BT
@@ -22,6 +20,7 @@ import qualified Network.BitTorrent.Transport.TCP as TCP
 import qualified Network.BitTorrent.Transport.UTP as UTP
 import Network.BitTorrent.Util (initManager)
 import Network.PeerPool (acceptTCPTask, acceptUTPTask, newPeerPool, registerTorrent)
+import Network.TrackerSelection (firstSuccessful)
 import Network.Socket (close)
 import qualified System.Args as AG
 import System.Environment (getArgs)
@@ -91,7 +90,7 @@ main = do
                                 let mg =
                                       [ ( nm,
                                           ifh,
-                                          [ TR.new manager url ifh peerId port 0 0 0 Started True 50
+                                          [ TR.new manager url ifh peerId port 0 0 1 Started True 50
                                           | url <- MG.trackerUrl m
                                           ]
                                         )
@@ -107,7 +106,7 @@ main = do
                                 let tr =
                                       [ ( nm,
                                           ifh,
-                                          [ TR.new manager url ifh peerId port 0 0 0 Started True 50
+                                          [ TR.new manager url ifh peerId port 0 0 remaining Started True 50
                                           | url <-
                                               List.concat $
                                                 maybeToList (BT.announce to) : BT.announceList to
@@ -115,10 +114,10 @@ main = do
                                         )
                                       | to <- AG.files c,
                                         let nm = BT.name to,
-                                        ifh <- case BT.version to of
-                                          BT.V1 t -> [t.infoHash]
-                                          BT.V2 t -> [t.infoHash]
-                                          BT.Hybrid f t -> [f.infoHash, t.infoHash]
+                                        (ifh, remaining) <- case BT.version to of
+                                          BT.V1 t -> [(t.infoHash, bytesLeft t.files)]
+                                          BT.V2 t -> [(t.infoHash, bytesLeft t.files)]
+                                          BT.Hybrid f t -> [(f.infoHash, bytesLeft f.files), (t.infoHash, bytesLeft t.files)]
                                       ]
 
                                 -- Magnets
@@ -131,9 +130,7 @@ main = do
                                           putStrLn $ "Starting magnet \"" ++ n ++ "\"."
                                         Nothing -> putStrLn "Starting a magnet"
 
-                                      res <- firstSuccessful $ map TR.announce $ catMaybes tra
-
-                                      pure ()
+                                      selectTracker (catMaybes tra)
                                   )
                                   mg
 
@@ -144,16 +141,13 @@ main = do
 
                                       putStrLn $ "Starting torrent \"" ++ show nm ++ "\"."
 
-                                      res <- firstSuccessful $ map TR.announce $ catMaybes tra
-
-                                      pure ()
+                                      selectTracker (catMaybes tra)
                                   )
                                   tr
 
                                 unless (null tasks) (void $ waitAny tasks)
   where
-    firstSuccessful [] = fail "None successful"
-    firstSuccessful (h : t) =
-      try h >>= \case
-        Left (_ :: IOError) -> firstSuccessful t
-        Right v -> pure v
+    bytesLeft files = fromInteger $ min (toInteger (maxBound :: Int)) (sum (map BT.length files))
+    selectTracker trackers = do
+      response <- firstSuccessful 20000000 (hPutStrLn stderr) (map TR.announce trackers)
+      hPutStrLn stderr $ "Tracker succeeded: " ++ show (length (TR.peers response)) ++ " peers returned."

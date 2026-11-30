@@ -34,6 +34,16 @@ tests =
     ("UDP short announce", rejected (\tid -> word 1 <> tid)),
     ("UDP malformed compact peers", rejected (\tid -> response tid "x")),
     ("UDP unexpected action", rejected (\tid -> word 2 <> tid)),
+    ("UDP tries a working endpoint when the first endpoint is silent",
+      withTracker AF_INET (\tid -> response tid "") $ \req ->
+        bracket (socket AF_INET Datagram defaultProtocol) close $ \silent -> do
+          bind silent (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
+          blackhole <- getSocketName silent
+          addresses <- getAddrInfo (Just defaultHints {addrSocketType = Datagram}) (Just "127.0.0.1") (Just (show (maybe 0 id (port (UDP.host req)))))
+          case addresses of
+            working : _ -> UDP.announceWithAddresses req [working {addrAddress = blackhole}, working]
+              >>= assertEqual (TrackerResponse 1800 (Just 7) (Just 11) [])
+            [] -> fail "No loopback endpoint"),
     ( "UDP retries a dropped connect request",
       withTrackerDropping True AF_INET (\tid -> response tid "") $ \req ->
         UDP.announce req >>= assertEqual (TrackerResponse 1800 (Just 7) (Just 11) [])

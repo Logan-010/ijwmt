@@ -2,7 +2,8 @@
 
 module TrackerHTTPSpec (tests) where
 
-import Control.Exception (IOException, try)
+import Control.Concurrent (forkFinally, killThread, newEmptyMVar, putMVar, takeMVar)
+import Control.Exception (IOException, bracket, throwIO, try)
 import qualified Data.BitTorrent.Bencode as BE
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
@@ -10,9 +11,13 @@ import qualified Data.Map as Map
 import Network.BitTorrent.Tracker
 import qualified Network.BitTorrent.Tracker.HTTP as HTTP
 import Network.BitTorrent.Util (initManager)
-import Network.Socket (SockAddr (..), tupleToHostAddress, tupleToHostAddress6)
+import Network.HTTP.Client (HttpException)
+import Network.HTTP.Types (parseQuery)
+import Network.Socket (SockAddr (..), Family (AF_INET), SocketType (Stream), accept, bind, close, defaultProtocol, getSocketName, listen, socket, tupleToHostAddress, tupleToHostAddress6)
+import Network.Socket.ByteString (recv, sendAll)
 import Network.URL (importURL, url_params)
 import System.IO.Error (ioeGetErrorString)
+import System.Timeout (timeout)
 import TestSupport
 
 tests :: [Test]
@@ -30,12 +35,35 @@ tests =
     ("tracker HTTP: empty non-compact list", check (response []) [("peers", BE.BList [])]),
     ("tracker HTTP: missing peer fields", check (response []) []),
     ("tracker HTTP: ignore extension fields", check (response []) [("warning message", BE.BString "warning"), ("min interval", BE.BInt 60)]),
+    ("tracker HTTP: binary announce query on the wire", do
+        let hash = BS.pack [0, 32, 37, 38, 43, 47, 61, 63, 127, 128, 129, 200, 254, 255, 1, 2, 3, 4, 5, 6]
+            identifier = BS.reverse hash
+            checkRequest request = do
+              let target = BSC.words request !! 1
+                  query = parseQuery (BSC.dropWhile (/= '?') target)
+              assertEqual (Just (Just hash)) (lookup "info_hash" query)
+              assertEqual (Just (Just identifier)) (lookup "peer_id" query)
+              assertEqual (Just (Just "a+b&c")) (lookup "passkey" query)
+              assertEqual (Just (Just "1234")) (lookup "left" query)
+              assertEqual Nothing (lookup "event" query)
+        withHTTP "200 OK" (payload []) checkRequest $ \address -> do
+          manager <- initManager
+          url <- maybe (fail "Invalid URL") pure (importURL (address ++ "?passkey=a%2Bb%26c&info_hash=old&event=stopped"))
+          HTTP.announce manager (HTTP.encode url hash identifier 6881 0 0 1234 None True 50) >>= assertEqual (response [])),
+    ("tracker HTTP: report HTTP errors before decoding HTML", do
+        withHTTP "503 Service Unavailable" "<html>unavailable</html>" (const (pure ())) $ \address -> do
+          manager <- initManager
+          url <- maybe (fail "Invalid URL") pure (importURL address)
+          result <- try (HTTP.announce manager url) :: IO (Either HttpException TrackerResponse)
+          case result of
+            Left _ -> pure ()
+            Right value -> fail ("Expected HTTP failure, got " ++ show value)),
     ("tracker HTTP: failure reason preserved", do
         result <- try (HTTP.decode (BE.encode (dict [("failure reason", BE.BString "not registered")]))) :: IO (Either IOException TrackerResponse)
         case result of
           Left err -> assertEqual "Invalid tracker response: not registered" (ioeGetErrorString err)
           Right value -> fail ("Expected tracker failure, got " ++ show value))
-  ]
+   ]
     ++ [("tracker HTTP: new accepts " ++ label ++ " infohash", do
            manager <- initManager
            case importURL address of
@@ -102,3 +130,31 @@ rejected bytes = do
   case result of
     Left _ -> pure ()
     Right value -> fail ("Expected rejection, got " ++ show value)
+
+-- Exercise the real HTTP request, not just the intermediate URL structure.
+withHTTP :: BS.ByteString -> BS.ByteString -> (BS.ByteString -> IO ()) -> (String -> IO ()) -> IO ()
+withHTTP status body checkRequest client =
+  bracket (socket AF_INET Stream defaultProtocol) close $ \listener -> do
+    bind listener (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
+    listen listener 1
+    address <- getSocketName listener
+    port <- case address of
+      SockAddrInet p _ -> pure p
+      _ -> fail "Unexpected HTTP listener address"
+    done <- newEmptyMVar
+    let readHeaders peer bytes
+          | "\r\n\r\n" `BS.isInfixOf` bytes = pure bytes
+          | otherwise = do
+              chunk <- recv peer 4096
+              if BS.null chunk then fail "Incomplete HTTP request" else readHeaders peer (bytes <> chunk)
+        server = bracket (fst <$> accept listener) close $ \peer -> do
+          request <- readHeaders peer ""
+          checkRequest request
+          sendAll peer ("HTTP/1.1 " <> status <> "\r\nContent-Length: " <> BSC.pack (show (BS.length body)) <> "\r\nConnection: close\r\n\r\n" <> body)
+    bracket (forkFinally server (putMVar done)) killThread $ \_ -> do
+      result <- timeout 3000000 $ do
+        client ("http://127.0.0.1:" ++ show port ++ "/announce")
+        takeMVar done >>= either throwIO pure
+      case result of
+        Nothing -> fail "Local HTTP test timed out"
+        Just () -> pure ()
