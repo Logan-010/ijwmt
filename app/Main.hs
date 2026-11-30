@@ -89,21 +89,24 @@ main = do
 
                                 -- Magnets
                                 let mg =
-                                      [ ( ifh,
+                                      [ ( nm,
+                                          ifh,
                                           [ TR.new manager url ifh peerId port 0 0 0 Started True 50
                                           | url <- MG.trackerUrl m
                                           ]
                                         )
                                       | m <- AG.magnets c,
                                         tpc <- MG.topic m,
-                                        let ifh = case tpc of
+                                        let nm = MG.displayName m
+                                            ifh = case tpc of
                                               V1 b -> b
                                               V2 b -> b
                                       ]
 
                                 -- Torrents
                                 let tr =
-                                      [ ( ifh,
+                                      [ ( nm,
+                                          ifh,
                                           [ TR.new manager url ifh peerId port 0 0 0 Started True 50
                                           | url <-
                                               List.concat $
@@ -111,6 +114,7 @@ main = do
                                           ]
                                         )
                                       | to <- AG.files c,
+                                        let nm = BT.name to,
                                         ifh <- case BT.version to of
                                           BT.V1 t -> [t.infoHash]
                                           BT.V2 t -> [t.infoHash]
@@ -119,8 +123,13 @@ main = do
 
                                 -- Magnets
                                 mapM_
-                                  ( \(hsh, tra) -> do
+                                  ( \(nm, hsh, tra) -> do
                                       registerTorrent pool hsh M.callback
+
+                                      case nm of
+                                        Just n ->
+                                          putStrLn $ "Starting magnet \"" ++ n ++ "\"."
+                                        Nothing -> putStrLn "Starting a magnet"
 
                                       res <- firstSuccessful $ map TR.announce $ catMaybes tra
 
@@ -130,8 +139,10 @@ main = do
 
                                 -- Torrents
                                 mapM_
-                                  ( \(hsh, tra) -> do
+                                  ( \(nm, hsh, tra) -> do
                                       registerTorrent pool hsh T.callback
+
+                                      putStrLn $ "Starting torrent \"" ++ show nm ++ "\"."
 
                                       res <- firstSuccessful $ map TR.announce $ catMaybes tra
 

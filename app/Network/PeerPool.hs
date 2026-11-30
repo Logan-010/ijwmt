@@ -22,6 +22,7 @@ import Network.BitTorrent.Transport.TCP (TCP (..), acceptTCP, connectTCP)
 import Network.BitTorrent.Transport.UTP (UTP, acceptUTP, closeUTP, connectUTP)
 import Network.Socket (SockAddr, close)
 import System.Timeout (timeout)
+import qualified Data.Bifunctor as BF
 
 type PeerHandler = AnyPeerStream -> IO ()
 
@@ -33,13 +34,14 @@ newPeerPool = PeerPool <$> newTVarIO (Map.empty, Map.empty) <*> newQSem 64 <*> g
 registerTorrent :: PeerPool -> ByteString -> PeerHandler -> IO ()
 registerTorrent (PeerPool torrents _ _) infoHash handler = do
   unless (BS.length infoHash == 20) (fail "Info hash must be 20 bytes")
-  atomically $ modifyTVar' torrents $ \(handlers, hashes) ->
-    (Map.insert infoHash handler handlers, Map.insert (SHA1.hash ("req2" <> infoHash)) infoHash hashes)
+  atomically $ modifyTVar' torrents $ BF.bimap
+    (Map.insert infoHash handler)
+    (Map.insert (SHA1.hash ("req2" <> infoHash)) infoHash)
 
 unregisterTorrent :: PeerPool -> ByteString -> IO ()
 unregisterTorrent (PeerPool torrents _ _) infoHash =
-  atomically $ modifyTVar' torrents $ \(handlers, hashes) ->
-    (Map.delete infoHash handlers, Map.delete (SHA1.hash ("req2" <> infoHash)) hashes)
+  atomically $ modifyTVar' torrents $ BF.bimap
+  (Map.delete infoHash) (Map.delete (SHA1.hash ("req2" <> infoHash)))
 
 openStreams :: UTP -> SockAddr -> IO AnyPeerStream
 openStreams utp addr = do
