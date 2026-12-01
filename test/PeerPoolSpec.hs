@@ -12,7 +12,7 @@ import Data.BitTorrent.Wire (decodeHandshake, encodeHandshake)
 import qualified Data.ByteString as BS
 import Network.BitTorrent (AnyPeerStream (..), PeerStream (..))
 import Network.BitTorrent.Transport.MSE (initiate, respond)
-import Network.BitTorrent.Transport.TCP (TCP (..), connectTCP, newTcpSocket)
+import Network.BitTorrent.Transport.TCP (TCP (..), acceptTCP, connectTCP, newTcpSocket)
 import Network.BitTorrent.Transport.UTP (UTP, acceptUTP, closeUTP, closeUTPSocket, newUTP, newUTPSocket)
 import Network.PeerPool
 import qualified Network.Socket as NS
@@ -29,11 +29,42 @@ tests =
     ("Peer pool: outgoing encrypted handshake", bounded (handshake firstHash >>= \reply -> outgoing False reply True)),
     ("Peer pool: outgoing plaintext fallback handshake", bounded (handshake firstHash >>= \reply -> outgoing True reply True)),
     ("Peer pool: outgoing rejects mismatched handshake", bounded (handshake secondHash >>= \reply -> outgoing False reply False)),
-    ("Peer pool: outgoing rejects malformed handshake", bounded (outgoing False (BS.replicate 68 0) False))
+    ("Peer pool: outgoing rejects malformed handshake", bounded (outgoing False (BS.replicate 68 0) False)),
+    ("Peer pool: unresponsive uTP falls back to TCP", fallbackBounded (tcpFallback True)),
+    ("Peer pool: unresponsive encryption falls back to plaintext", fallbackBounded (tcpFallback False))
   ]
 
 bounded :: IO () -> IO ()
 bounded action = timeout 5000000 action >>= maybe (fail "Peer pool test timed out") pure
+
+fallbackBounded :: IO () -> IO ()
+fallbackBounded action = timeout 12000000 action >>= maybe (fail "Peer fallback test timed out") pure
+
+-- Keep UDP open without servicing it to model a peer that silently drops uTP.
+-- Likewise, keep the first TCP connection open without answering MSE.
+tcpFallback :: Bool -> IO ()
+tcpFallback useUTP =
+  bracket (NS.socket NS.AF_INET NS.Stream NS.defaultProtocol) NS.close $ \socket -> do
+    NS.bind socket (NS.SockAddrInet 0 (NS.tupleToHostAddress (127, 0, 0, 1)))
+    NS.listen socket 16
+    address <- NS.getSocketName socket
+    tcp <- newTcpSocket socket
+    bracket (NS.socket NS.AF_INET NS.Datagram NS.defaultProtocol) NS.close $ \udp -> do
+      NS.bind udp address
+      withUTP $ \client _ -> do
+        pool <- newPeerPool
+        received <- newEmptyMVar
+        registerTorrent pool firstHash $ \stream -> readBytes stream 7 >>= putMVar received
+        let serve = bracket (fst <$> acceptTCP tcp) (NS.close . inner) $ \encrypted -> do
+              void (readBytes encrypted 96)
+              bracket (fst <$> acceptTCP tcp) (NS.close . inner) $ \plain -> do
+                void (readBytes plain 68)
+                reply <- handshake firstHash
+                writeBytes plain (reply <> "payload")
+        withAsync serve $ \worker -> do
+          connectToPeerWith pool (if useUTP then Just client else Nothing) True firstHash address
+          wait worker
+          assertEqual "payload" =<< takeMVar received
 
 firstHash :: BS.ByteString
 firstHash = SHA1.hash "first torrent"

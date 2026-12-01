@@ -204,8 +204,8 @@ main = do
                                         let peers = List.nub [(hsh, TR.ip peer) | (hsh, addresses) <- magnetPeers ++ torrentPeers, peer <- addresses]
                                             connect (hsh, addr) =
                                               void
-                                                ( try (timeout 30000000 (connectToPeerWith pool outgoing (not (AG.noTcp c)) hsh addr))
-                                                    :: IO (Either IOException (Maybe ()))
+                                                ( try (connectToPeerWith pool outgoing (not (AG.noTcp c)) hsh addr)
+                                                    :: IO (Either IOException ())
                                                 )
                                                 
                                         withAsync (mapConcurrently_ connect peers) $ \_ ->
