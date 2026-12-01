@@ -3,6 +3,7 @@
 <!--toc:start-->
 - [IJWMT (I Just Want My Torrent)](#ijwmt-i-just-want-my-torrent)
   - [TO-DO](#to-do)
+    - [Client](#client)
     - [Peer Transports](#peer-transports)
     - [Peer Discovery](#peer-discovery)
     - [Tracker Protocols](#tracker-protocols)
@@ -12,6 +13,12 @@
 Purely functional minimalist BitTorrent client in your terminal
 
 ## TO-DO
+
+### Client
+
+- [ ] V2 FileManager validation
+- [ ] Torrent callback
+- [ ] Configurable encryption (?)
 
 ### Peer Transports
 
