@@ -148,13 +148,15 @@ main = do
                                               [ ( nm,
                                                   ifh,
                                                   fm,
+                                                  tf,
                                                   [ TR.new manager url ifh peerId port 0 0 remaining Started True 50
                                                   | url <-
                                                       List.concat $
                                                         maybeToList (BT.announce to) : BT.announceList to
                                                   ]
                                                 )
-                                              | (to, fm) <- torrents,
+                                              | tf <- AG.files c,
+                                                (to, fm) <- torrents,
                                                 let nm = BT.name to,
                                                 (ifh, remaining) <- case BT.version to of
                                                   BT.V1 t -> [(t.infoHash, bytesLeft t.files)]
@@ -182,8 +184,8 @@ main = do
 
                                         torrentPeers <-
                                           mapM
-                                            ( \(nm, hsh, fm, tra) -> do
-                                                registerTorrent pool (BS.take 20 hsh) $ T.callback sig fm
+                                            ( \(nm, hsh, fm, tf, tra) -> do
+                                                registerTorrent pool (BS.take 20 hsh) $ T.callback sig tf fm
 
                                                 putStrLn $ "Getting peers for your torrent \"" ++ show nm ++ "\"."
 
@@ -200,12 +202,11 @@ main = do
                                         outgoing <- traverse UTP.newUTP utp
                                         
                                         let peers = List.nub [(hsh, TR.ip peer) | (hsh, addresses) <- magnetPeers ++ torrentPeers, peer <- addresses]
-                                            connect (hsh, addr) = do
-                                              result <- try (timeout 30000000 (connectToPeerWith pool outgoing (not (AG.noTcp c)) hsh addr))
-                                              case result of
-                                                Left (err :: IOException) -> hPutStrLn stderr ("Peer failed: " ++ displayException err)
-                                                Right Nothing -> hPutStrLn stderr "Peer timed out."
-                                                Right (Just ()) -> pure ()
+                                            connect (hsh, addr) =
+                                              void
+                                                ( try (timeout 30000000 (connectToPeerWith pool outgoing (not (AG.noTcp c)) hsh addr))
+                                                    :: IO (Either IOException (Maybe ()))
+                                                )
                                                 
                                         withAsync (mapConcurrently_ connect peers) $ \_ ->
                                           unless (null tasks) (void $ waitAny tasks)

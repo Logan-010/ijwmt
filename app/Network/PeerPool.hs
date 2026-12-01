@@ -5,6 +5,7 @@
 module Network.PeerPool (PeerPool, PeerHandler, newPeerPool, registerTorrent, unregisterTorrent, connectToPeer, connectToPeerWith, acceptTCPTask, acceptUTPTask) where
 
 import Capabilities (reserved)
+import Control.Concurrent (forkIO)
 import Control.Concurrent.Async (Async, async)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO)
@@ -112,7 +113,7 @@ acceptTask pool@(PeerPool torrents workers peerId) acceptPeer closePeer =
         run =
           void (try (restore work) :: IO (Either IOError ()))
             `finally` (closePeer peer `finally` signalQSem workers)
-    void (async run) `onException` (closePeer peer `finally` signalQSem workers)
+    void (forkIO run) `onException` (closePeer peer `finally` signalQSem workers)
 
 offloadPeer :: PeerPool -> ByteString -> AnyPeerStream -> IO ()
 offloadPeer (PeerPool torrents _ _) infoHash stream = do

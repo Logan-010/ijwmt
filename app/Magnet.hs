@@ -4,7 +4,7 @@
 
 module Magnet (callback, newState, decodeMetadata) where
 
-import Control.Concurrent (MVar, readMVar)
+import Control.Concurrent (MVar, readMVar, newEmptyMVar, putMVar)
 import Control.Concurrent.MVar (modifyMVar, newMVar)
 import Control.Monad (forM, unless, when)
 import qualified Crypto.Hash.SHA1 as SHA1
@@ -45,6 +45,7 @@ callback :: MagnetState -> PeerHandler
 callback MagnetState {sig, base, infoHashes, ready} stream = do
   readMVar sig
   existing <- readMVar ready
+  meta <- newEmptyMVar
   manager <- case existing of
     Just fm -> pure fm
     Nothing -> do
@@ -59,15 +60,15 @@ callback MagnetState {sig, base, infoHashes, ready} stream = do
       info <- case torrents of
         t : _ -> pure t
         [] -> fail "Magnet has no infohash"
+      putMVar meta info
       modifyMVar ready $ \case
         Just fm -> pure (Just fm, fm)
         Nothing -> do
           fm <- FM.fromTorrent base info
-          case TR.version info of
-            TR.V2 _ -> pure ()
-            _ -> FM.recheck fm
+          FM.recheck fm
           pure (Just fm, fm)
-  T.callback sig manager stream
+  info <- readMVar meta
+  T.callback sig info manager stream
   where
     handshake =
       WN.recvMessage stream >>= \case
