@@ -27,6 +27,7 @@ import Network.BitTorrent.Util (initManager)
 import Network.HTTP.Client (HttpException)
 import Network.PeerPool (acceptTCPTask, acceptUTPTask, connectToPeerWith, newPeerPool, registerTorrent)
 import Network.Socket (close)
+import Pb (bars)
 import qualified System.Args as AG
 import System.Console.AsciiProgress (displayConsoleRegions)
 import System.Directory (createDirectoryIfMissing)
@@ -110,15 +111,16 @@ main = do
                                           _ -> fail "No listeners"
                                         manager <- initManager
                                         peerId <- generatePeerId
+                                        bs <- bars
 
                                         sig <- newEmptyMVar
                                         let base = fromMaybe "." (AG.out c)
-                                        
+
                                         magnets <-
                                           mapM
                                             ( \m -> do
                                                 let hashes = List.nub [case topic of V1 b -> b; V2 b -> b | topic <- MG.topic m]
-                                                state <- M.newState sig base hashes
+                                                state <- M.newState sig base hashes bs
                                                 pure (m, state, hashes)
                                             )
                                             (AG.magnets c)
@@ -130,7 +132,7 @@ main = do
                                                 pure (to, fm)
                                             )
                                             (AG.files c)
-                                            
+
                                         let mg =
                                               [ ( nm,
                                                   ifh,
@@ -185,7 +187,7 @@ main = do
                                         torrentPeers <-
                                           mapM
                                             ( \(nm, hsh, fm, tf, tra) -> do
-                                                registerTorrent pool (BS.take 20 hsh) $ T.callback sig tf fm
+                                                registerTorrent pool (BS.take 20 hsh) $ T.callback sig bs tf fm
 
                                                 putStrLn $ "Getting peers for your torrent \"" ++ show nm ++ "\"."
 
@@ -200,14 +202,14 @@ main = do
                                         putMVar sig ()
 
                                         outgoing <- traverse UTP.newUTP utp
-                                        
+
                                         let peers = List.nub [(hsh, TR.ip peer) | (hsh, addresses) <- magnetPeers ++ torrentPeers, peer <- addresses]
                                             connect (hsh, addr) =
                                               void
-                                                ( try (connectToPeerWith pool outgoing (not (AG.noTcp c)) hsh addr)
-                                                    :: IO (Either IOException ())
+                                                ( try (connectToPeerWith pool outgoing (not (AG.noTcp c)) hsh addr) ::
+                                                    IO (Either IOException ())
                                                 )
-                                                
+
                                         withAsync (mapConcurrently_ connect peers) $ \_ ->
                                           unless (null tasks) (void $ waitAny tasks)
   where

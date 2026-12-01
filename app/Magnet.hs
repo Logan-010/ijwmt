@@ -4,7 +4,7 @@
 
 module Magnet (callback, newState, decodeMetadata) where
 
-import Control.Concurrent (MVar, readMVar, newEmptyMVar, putMVar)
+import Control.Concurrent (MVar, newEmptyMVar, putMVar, readMVar)
 import Control.Concurrent.MVar (modifyMVar, newMVar)
 import Control.Monad (forM, unless, when)
 import qualified Crypto.Hash.SHA1 as SHA1
@@ -15,11 +15,14 @@ import qualified Data.BitTorrent.Extension as EX
 import qualified Data.BitTorrent.Wire as WE
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import Data.Map (Map)
 import qualified Data.Map.Strict as Map
 import qualified FileManager as FM
 import qualified Network.BitTorrent.Wire as WN
 import Network.PeerPool (PeerHandler)
+import System.Console.AsciiProgress (ProgressBar)
 import qualified Torrent as T
+import Control.Concurrent.STM (TVar)
 
 decodeMetadata :: ByteString -> ByteString -> Either String TR.Torrent
 decodeMetadata expectedHash raw = do
@@ -35,19 +38,20 @@ decodeMetadata expectedHash raw = do
         (20, TR.V2 _) -> Left "V1 infohash requires v1 or hybrid metadata"
         (32, TR.V1 _) -> Left "V2 infohash requires v2 or hybrid metadata"
         _ -> Right torrent
-    
+
 data MagnetState = MagnetState
   { sig :: MVar (),
     base :: FilePath,
     infoHashes :: [ByteString],
+    bars :: TVar (Map String ProgressBar),
     ready :: MVar (Maybe FM.FileManager)
   }
 
-newState :: MVar () -> FilePath -> [ByteString] -> IO MagnetState
-newState sig base infoHashes = MagnetState sig base infoHashes <$> newMVar Nothing
+newState :: MVar () -> FilePath -> [ByteString] -> TVar (Map String ProgressBar) -> IO MagnetState
+newState sig base infoHashes bars = MagnetState sig base infoHashes bars <$> newMVar Nothing
 
 callback :: MagnetState -> PeerHandler
-callback MagnetState {sig, base, infoHashes, ready} stream = do
+callback MagnetState {sig, base, infoHashes, bars, ready} stream = do
   readMVar sig
   existing <- readMVar ready
   meta <- newEmptyMVar
@@ -73,7 +77,7 @@ callback MagnetState {sig, base, infoHashes, ready} stream = do
           FM.recheck fm
           pure (Just fm, fm)
   info <- readMVar meta
-  T.callback sig info manager stream
+  T.callback sig bars info manager stream
   where
     handshake =
       WN.recvMessage stream >>= \case
