@@ -16,13 +16,14 @@ data Args = Args
     noUtp :: Bool,
     interface :: String,
     port :: Int,
+    out :: Maybe String,
     files :: [Torrent],
     magnets :: [Magnet]
   }
   deriving (Show, Eq)
 
 defaultArgs :: Args
-defaultArgs = Args False False False False "::" 8877 [] []
+defaultArgs = Args False False False False "::" 8877 Nothing [] []
 
 helpStr :: String
 helpStr =
@@ -38,6 +39,7 @@ helpStr =
       "  -u, --noUtp           Disable uTP connections",
       "  -i, --interface ADDR  Set TCP and uTP bind IP address (default: ::)",
       "  -p, --port PORT       Set TCP and uTP port (default: 8877; 0: automatic)",
+      "  -o, --out DIR         Output directory for downloads (defaults to working directory)",
       "  -f, --file PATH       Load a torrent file (can be repeated)",
       "",
       "Arguments:",
@@ -72,6 +74,9 @@ parse args =
               Just n | n >= 0 && n <= 65535 -> parse' ta $ p {port = n}
               _ -> pure $ Left "Invalid listen port (expected 0-65535)"
             Nothing -> pure $ Left "Missing listen port"
+        | h `elem` ["-o", "--out"] -> case uncons t of
+            Just (he, ta) -> parse' ta $ p {out = Just he}
+            Nothing -> pure $ Left "Missing output directory"
         | h `elem` ["-f", "--file"] -> case uncons t of
             Just (he, ta) ->
               BS.readFile he >>= \c ->

@@ -23,6 +23,7 @@ executable ijwmt
   -- other-extensions:
   other-modules:
     Capabilities
+    FileManager
     Magnet
     Network.PeerPool
     Pb
@@ -37,6 +38,7 @@ executable ijwmt
     , containers
     , cryptohash-sha1
     , cryptohash-sha256
+    , filepath
     , http-client
     , ijwmt
     , network
