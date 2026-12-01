@@ -112,6 +112,7 @@ test-suite ijwmt-test
     Data.BitTorrent.Wire
     ExtensionSpec
     FileManager
+    FileManagerSpec
     Magnet
     MagnetSpec
     MSESpec
