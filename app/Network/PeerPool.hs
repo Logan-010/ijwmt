@@ -2,13 +2,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
-module Network.PeerPool (PeerPool, PeerHandler, newPeerPool, registerTorrent, unregisterTorrent, connectToPeer, acceptTCPTask, acceptUTPTask) where
+module Network.PeerPool (PeerPool, PeerHandler, newPeerPool, registerTorrent, unregisterTorrent, connectToPeer, connectToPeerWith, acceptTCPTask, acceptUTPTask) where
 
 import Capabilities (reserved)
 import Control.Concurrent.Async (Async, async)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO)
-import Control.Exception (finally, mask, onException, try)
+import Control.Exception (bracket, bracket_, finally, mask, onException, try)
 import Control.Monad (forever, unless, void, when)
 import qualified Crypto.Hash.SHA1 as SHA1
 import qualified Data.Bifunctor as BF
@@ -16,7 +16,6 @@ import Data.BitTorrent.Wire (decodeHandshake, encodeHandshake, generatePeerId)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
 import Network.BitTorrent (AnyPeerStream (..), PeerStream (readBytes, writeBytes))
 import Network.BitTorrent.Transport.MSE (initiate, respond)
 import Network.BitTorrent.Transport.TCP (TCP (..), acceptTCP, connectTCP)
@@ -48,39 +47,39 @@ unregisterTorrent (PeerPool torrents _ _) infoHash =
         (Map.delete infoHash)
         (Map.delete (SHA1.hash ("req2" <> infoHash)))
 
-openStreams :: UTP -> SockAddr -> IO AnyPeerStream
-openStreams utp addr = do
-  utpStream <-
-    try (connectUTP utp addr) >>= \case
-      Left (_ :: IOError) -> pure Nothing
-      Right v -> pure $ Just v
-  tcpStream <-
-    if isJust utpStream
-      then pure Nothing
-      else
-        try (connectTCP addr) >>= \case
-          Left (_ :: IOError) -> pure Nothing
-          Right v -> pure $ Just v
-
-  case (tcpStream, utpStream) of
-    (Just t, Nothing) -> pure $ AnyPeerStream t
-    (Nothing, Just u) -> pure $ AnyPeerStream u
-    (Just _, Just u) -> pure $ AnyPeerStream u
-    (Nothing, Nothing) -> fail "Could not connect to peer"
+openStreams :: Maybe UTP -> Bool -> SockAddr -> IO (AnyPeerStream, IO ())
+openStreams utp tcp addr = do
+  stream <- case utp of
+    Nothing -> pure Nothing
+    Just u ->
+      try (connectUTP u addr) >>= \case
+        Left (_ :: IOError) -> pure Nothing
+        Right v -> pure (Just v)
+  case stream of
+    Just u -> pure (AnyPeerStream u, closeUTP u)
+    Nothing
+      | tcp -> do
+          t <- connectTCP addr
+          pure (AnyPeerStream t, close (inner t))
+      | otherwise -> fail "Could not connect to peer"
 
 connectToPeer :: PeerPool -> UTP -> ByteString -> SockAddr -> IO ()
-connectToPeer pool@(PeerPool _ _ peerId) utp infoHash addr =
-  openStreams utp addr >>= \stream ->
-    try (initiate infoHash stream)
-      >>= ( \case
-              Left (_ :: IOError) -> openStreams utp addr
-              Right m -> pure $ AnyPeerStream m
-          )
-      >>= \peer -> do
-        either fail (writeBytes peer) (encodeHandshake reserved infoHash peerId)
-        (_, remoteHash, _) <- readBytes peer 68 >>= either fail pure . decodeHandshake
-        unless (remoteHash == infoHash) (fail "Peer info hash does not match handshake")
-        offloadPeer pool infoHash peer
+connectToPeer pool utp = connectToPeerWith pool (Just utp) True
+
+connectToPeerWith :: PeerPool -> Maybe UTP -> Bool -> ByteString -> SockAddr -> IO ()
+connectToPeerWith pool@(PeerPool _ workers peerId) utp tcp infoHash addr =
+  bracket_ (waitQSem workers) (signalQSem workers) $ do
+    encrypted <- bracket (openStreams utp tcp addr) snd $ \(stream, _) ->
+      try (initiate infoHash stream) >>= \case
+        Left (_ :: IOError) -> pure False
+        Right m -> run (AnyPeerStream m) >> pure True
+    unless encrypted (bracket (openStreams utp tcp addr) snd (run . fst))
+  where
+    run peer = do
+      either fail (writeBytes peer) (encodeHandshake reserved infoHash peerId)
+      (_, remoteHash, _) <- readBytes peer 68 >>= either fail pure . decodeHandshake
+      unless (remoteHash == infoHash) (fail "Peer info hash does not match handshake")
+      offloadPeer pool infoHash peer
 
 acceptTCPTask :: PeerPool -> TCP -> IO (Async ())
 acceptTCPTask pool tcp =

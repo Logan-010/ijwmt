@@ -3,18 +3,19 @@
 
 module Main (main) where
 
-import Control.Concurrent (putMVar)
-import Control.Concurrent.Async (cancel, waitAny)
-import Control.Concurrent.MVar (newMVar)
-import Control.Exception (Handler (..), IOException, bracket, catches, displayException, onException)
+import Control.Concurrent (newEmptyMVar, putMVar)
+import Control.Concurrent.Async (cancel, mapConcurrently_, waitAny, withAsync)
+import Control.Exception (Handler (..), IOException, bracket, catches, displayException, onException, try)
 import Control.Monad (unless, void, (>=>))
 import Data.BitTorrent (TorrentV1 (infoHash), TorrentV2 (infoHash))
 import qualified Data.BitTorrent as BT
 import Data.BitTorrent.Magnet (Topic (..))
 import qualified Data.BitTorrent.Magnet as MG
 import Data.BitTorrent.Wire (generatePeerId)
+import qualified Data.ByteString as BS
+import Data.Foldable (for_)
 import qualified Data.List as List
-import Data.Maybe (catMaybes, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, maybeToList)
 import qualified FileManager as FM
 import qualified Magnet as M
 import Network.BitTorrent.Socket (getPort, newTcp, newUdp)
@@ -24,7 +25,7 @@ import qualified Network.BitTorrent.Transport.TCP as TCP
 import qualified Network.BitTorrent.Transport.UTP as UTP
 import Network.BitTorrent.Util (initManager)
 import Network.HTTP.Client (HttpException)
-import Network.PeerPool (acceptTCPTask, acceptUTPTask, newPeerPool, registerTorrent)
+import Network.PeerPool (acceptTCPTask, acceptUTPTask, connectToPeerWith, newPeerPool, registerTorrent)
 import Network.Socket (close)
 import qualified System.Args as AG
 import System.Console.AsciiProgress (displayConsoleRegions)
@@ -33,7 +34,6 @@ import System.Environment (getArgs)
 import System.IO (hPutStrLn, stderr)
 import System.Timeout (timeout)
 import qualified Torrent as T
-import Data.Foldable (for_)
 
 firstSuccessful :: Int -> [IO a] -> IO a
 firstSuccessful deadline = go (1 :: Int)
@@ -111,33 +111,50 @@ main = do
                                         manager <- initManager
                                         peerId <- generatePeerId
 
-                                        -- Magnets
+                                        sig <- newEmptyMVar
+                                        let base = fromMaybe "." (AG.out c)
+                                        magnets <-
+                                          mapM
+                                            ( \m -> do
+                                                let hashes = List.nub [case topic of V1 b -> b; V2 b -> b | topic <- MG.topic m]
+                                                state <- M.newState sig base hashes
+                                                pure (m, state, hashes)
+                                            )
+                                            (AG.magnets c)
+                                        torrents <-
+                                          mapM
+                                            ( \to -> do
+                                                fm <- FM.fromTorrent base to
+                                                case BT.version to of
+                                                  BT.V2 _ -> pure ()
+                                                  _ -> FM.recheck fm
+                                                pure (to, fm)
+                                            )
+                                            (AG.files c)
                                         let mg =
                                               [ ( nm,
                                                   ifh,
+                                                  state,
                                                   [ TR.new manager url ifh peerId port 0 0 1 Started True 50
                                                   | url <- MG.trackerUrl m
                                                   ]
                                                 )
-                                              | m <- AG.magnets c,
-                                                tpc <- MG.topic m,
-                                                let nm = MG.displayName m
-                                                    ifh = case tpc of
-                                                      V1 b -> b
-                                                      V2 b -> b
+                                              | (m, state, hashes) <- magnets,
+                                                let nm = MG.displayName m,
+                                                ifh <- hashes
                                               ]
 
-                                        -- Torrents
                                         let tr =
                                               [ ( nm,
                                                   ifh,
+                                                  fm,
                                                   [ TR.new manager url ifh peerId port 0 0 remaining Started True 50
                                                   | url <-
                                                       List.concat $
                                                         maybeToList (BT.announce to) : BT.announceList to
                                                   ]
                                                 )
-                                              | to <- AG.files c,
+                                              | (to, fm) <- torrents,
                                                 let nm = BT.name to,
                                                 (ifh, remaining) <- case BT.version to of
                                                   BT.V1 t -> [(t.infoHash, bytesLeft t.files)]
@@ -145,46 +162,51 @@ main = do
                                                   BT.Hybrid f t -> [(f.infoHash, bytesLeft f.files), (t.infoHash, bytesLeft t.files)]
                                               ]
 
-                                        sig <- newMVar False
-                                        fileManager <- FM.newEmpty
+                                        magnetPeers <-
+                                          mapM
+                                            ( \(nm, hsh, state, tra) -> do
+                                                registerTorrent pool (BS.take 20 hsh) $ M.callback state
 
-                                        -- Magnets
-                                        mapM_
-                                          ( \(nm, hsh, tra) -> do
-                                              state <- M.newState sig hsh
-                                              registerTorrent pool hsh $ M.callback state
+                                                case nm of
+                                                  Just n ->
+                                                    putStrLn $ "Getting peers for your magnet \"" ++ n ++ "\"."
+                                                  Nothing -> putStrLn "Getting peers for a magnet"
 
-                                              case nm of
-                                                Just n ->
-                                                  putStrLn $ "Getting peers for your magnet \"" ++ n ++ "\"."
-                                                Nothing -> putStrLn "Getting peers for a magnet"
+                                                pl <- selectTracker (catMaybes tra)
 
-                                              pl <- selectTracker (catMaybes tra)
+                                                putStrLn $ "Got some peers (" ++ show (length (TR.peers pl)) ++ "), connecting."
 
-                                              putStrLn $ "Got some peers (" ++ show (length (TR.peers pl)) ++ "), starting to download."
+                                                pure (BS.take 20 hsh, TR.peers pl)
+                                            )
+                                            mg
 
-                                              pure ()
-                                          )
-                                          mg
+                                        torrentPeers <-
+                                          mapM
+                                            ( \(nm, hsh, fm, tra) -> do
+                                                registerTorrent pool (BS.take 20 hsh) $ T.callback sig fm
 
-                                        -- Torrents
-                                        mapM_
-                                          ( \(nm, hsh, tra) -> do
-                                              registerTorrent pool hsh $ T.callback sig
+                                                putStrLn $ "Getting peers for your torrent \"" ++ show nm ++ "\"."
 
-                                              putStrLn $ "Getting peers for your torrent \"" ++ show nm ++ "\"."
+                                                pl <- selectTracker (catMaybes tra)
 
-                                              pl <- selectTracker (catMaybes tra)
+                                                putStrLn $ "Got some peers (" ++ show (length (TR.peers pl)) ++ "), connecting."
 
-                                              putStrLn $ "Got some peers (" ++ show (length (TR.peers pl)) ++ "), starting to download."
+                                                pure (BS.take 20 hsh, TR.peers pl)
+                                            )
+                                            tr
 
-                                              pure ()
-                                          )
-                                          tr
+                                        putMVar sig ()
 
-                                        putMVar sig True
-
-                                        unless (null tasks) (void $ waitAny tasks)
+                                        outgoing <- traverse UTP.newUTP utp
+                                        let peers = List.nub [(hsh, TR.ip peer) | (hsh, addresses) <- magnetPeers ++ torrentPeers, peer <- addresses]
+                                            connect (hsh, addr) = do
+                                              result <- try (timeout 30000000 (connectToPeerWith pool outgoing (not (AG.noTcp c)) hsh addr))
+                                              case result of
+                                                Left (err :: IOException) -> hPutStrLn stderr ("Peer failed: " ++ displayException err)
+                                                Right Nothing -> hPutStrLn stderr "Peer timed out."
+                                                Right (Just ()) -> pure ()
+                                        withAsync (mapConcurrently_ connect peers) $ \_ ->
+                                          unless (null tasks) (void $ waitAny tasks)
   where
     bytesLeft files = fromInteger $ min (toInteger (maxBound :: Int)) (sum (map BT.length files))
     selectTracker trackers = firstSuccessful 20000000 (map TR.announce trackers)

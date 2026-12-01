@@ -2,27 +2,24 @@
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 
-module Magnet (callback, newState) where
+module Magnet (callback, newState, decodeMetadata) where
 
-import Control.Concurrent
-  ( MVar,
-    putMVar,
-    readMVar,
-    takeMVar,
-    threadDelay,
-  )
-import Control.Concurrent.MVar (newMVar)
-import Control.Monad (unless)
+import Control.Concurrent (MVar, readMVar)
+import Control.Concurrent.MVar (modifyMVar, newMVar)
+import Control.Monad (forM, unless, when)
 import qualified Crypto.Hash.SHA1 as SHA1
 import qualified Crypto.Hash.SHA256 as SHA256
 import qualified Data.BitTorrent as TR
+import qualified Data.BitTorrent.Bencode as BE
 import qualified Data.BitTorrent.Extension as EX
 import qualified Data.BitTorrent.Wire as WE
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Maybe (catMaybes)
+import qualified Data.Map.Strict as Map
+import qualified FileManager as FM
 import qualified Network.BitTorrent.Wire as WN
 import Network.PeerPool (PeerHandler)
+import qualified Torrent as T
 
 decodeMetadata :: ByteString -> ByteString -> Either String TR.Torrent
 decodeMetadata expectedHash raw = do
@@ -40,35 +37,63 @@ decodeMetadata expectedHash raw = do
         _ -> Right torrent
 
 data MagnetState = MagnetState
-  { sig :: MVar Bool,
-    infoHash :: ByteString,
-    meta :: MVar (Either [Maybe ByteString] TR.Torrent)
+  { sig :: MVar (),
+    base :: FilePath,
+    infoHashes :: [ByteString],
+    ready :: MVar (Maybe FM.FileManager)
   }
 
-newState :: MVar Bool -> ByteString -> IO MagnetState
-newState sig infoHash = MagnetState sig infoHash <$> newMVar (Left [])
+newState :: MVar () -> FilePath -> [ByteString] -> IO MagnetState
+newState sig base infoHashes = MagnetState sig base infoHashes <$> newMVar Nothing
 
 callback :: MagnetState -> PeerHandler
-callback MagnetState {sig, infoHash, meta} stream = do
-  let wait = readMVar sig >>= \s -> threadDelay 10000 >> unless s wait
-  wait
-
-  WN.sendMessage stream $ WE.Extended (0, handshake)
-
-  let mtd =
-        readMVar meta >>= \case
-          Left d
-            | null d || length d /= length (catMaybes d) -> error "TODO"
-            | otherwise -> case decodeMetadata infoHash $ BS.concat $ catMaybes d of
-                Left _ -> do
-                  _ <- takeMVar meta
-                  putMVar meta $ Left []
-                  mtd
-                Right t -> pure t
-          Right t -> pure t
-
-  info <- mtd
-
-  pure ()
+callback MagnetState {sig, base, infoHashes, ready} stream = do
+  readMVar sig
+  existing <- readMVar ready
+  manager <- case existing of
+    Just fm -> pure fm
+    Nothing -> do
+      WN.sendMessage stream $ WE.Extended (0, EX.encodeHandshake [EX.Metadata 0])
+      (extension, size) <- handshake
+      blocks <- forM [0 .. (size + 16383) `div` 16384 - 1] $ \piece -> do
+        let (_, request) = EX.encode (EX.UtMetadata (EX.UtMetaRequest piece))
+        WN.sendMessage stream $ WE.Extended (extension, request)
+        receive size piece
+      let raw = BS.concat blocks
+      torrents <- mapM (either fail pure . (`decodeMetadata` raw)) infoHashes
+      info <- case torrents of
+        t : _ -> pure t
+        [] -> fail "Magnet has no infohash"
+      modifyMVar ready $ \case
+        Just fm -> pure (Just fm, fm)
+        Nothing -> do
+          fm <- FM.fromTorrent base info
+          case TR.version info of
+            TR.V2 _ -> pure ()
+            _ -> FM.recheck fm
+          pure (Just fm, fm)
+  T.callback sig manager stream
   where
-    handshake = EX.encodeHandshake [EX.Metadata 0]
+    handshake =
+      WN.recvMessage stream >>= \case
+        WE.Extended (0, raw) -> case EX.decodeHandshake raw of
+          Just capabilities -> case [(n, s) | (EX.Metadata s, n) <- capabilities, n > 0, n <= 255, s > 0, s <= 16 * 1024 * 1024] of
+            (n, s) : _ -> pure (n, fromInteger s)
+            [] -> fail "Peer does not offer valid metadata"
+          Nothing -> fail "Invalid extension handshake"
+        _ -> handshake
+    receive size piece =
+      WN.recvMessage stream >>= \case
+        WE.Extended (1, raw) -> case BE.decodeOne raw of
+          Right (BE.DecodeResult (BE.BDict header) consumed) -> do
+            unless (Map.lookup "piece" header == Just (BE.BInt (toInteger piece))) (fail "Unexpected metadata piece")
+            case Map.lookup "msg_type" header of
+              Just (BE.BInt 1) -> do
+                unless (Map.lookup "total_size" header == Just (BE.BInt (toInteger size))) (fail "Metadata size mismatch")
+                let bytes = BS.drop consumed raw
+                when (BS.length bytes /= min 16384 (size - piece * 16384)) (fail "Invalid metadata block size")
+                pure bytes
+              Just (BE.BInt 2) -> fail "Peer rejected metadata request"
+              _ -> fail "Unexpected metadata message"
+          _ -> fail "Invalid metadata message"
+        _ -> receive size piece
