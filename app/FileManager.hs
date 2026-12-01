@@ -12,6 +12,7 @@ import qualified Data.ByteString as BS
 import Data.Map (Map)
 import qualified Data.Map as Map
 import Data.Maybe (catMaybes)
+import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 import System.IO (IOMode (ReadMode), hFileSize, withFile)
 
@@ -35,18 +36,21 @@ new dir chunkSize files
   where
     index FileMeta {path, hashes, fileSize} =
       let p = dir </> path
-       in withFile p ReadMode \f -> do
-            s <- hFileSize f
+       in doesFileExist p >>= \b ->
+            if b
+              then withFile p ReadMode \f -> do
+                s <- hFileSize f
 
-            unless
-              (fileSize /= s)
-              ( fail $
-                  unlines ["The file at \"", p, "\" does not match size in metadata. Expected ", show fileSize, " got ", show s, "."]
-              )
+                unless
+                  (fileSize /= s)
+                  ( fail $
+                      unlines ["The file at \"", p, "\" does not match size in metadata. Expected ", show fileSize, " got ", show s, "."]
+                  )
 
-            hsh <- collectHashes f chunkSize hashes
+                hsh <- collectHashes f chunkSize hashes
 
-            pure (path, Map.fromList hsh)
+                pure (path, Map.fromList hsh)
+              else pure (path, Map.empty)
     collectHashes handle size expected
       | null expected = fail "No hashes"
       | any (\e -> BS.length e == 20) expected =

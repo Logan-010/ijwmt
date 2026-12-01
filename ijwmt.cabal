@@ -35,6 +35,7 @@ executable ijwmt
     , async
     , base               >=4.20.2.0 && <4.22
     , bytestring
+    , directory
     , containers
     , cryptohash-sha1
     , cryptohash-sha256
