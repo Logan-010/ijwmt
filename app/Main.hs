@@ -113,6 +113,7 @@ main = do
 
                                         sig <- newEmptyMVar
                                         let base = fromMaybe "." (AG.out c)
+                                        
                                         magnets <-
                                           mapM
                                             ( \m -> do
@@ -125,12 +126,11 @@ main = do
                                           mapM
                                             ( \to -> do
                                                 fm <- FM.fromTorrent base to
-                                                case BT.version to of
-                                                  BT.V2 _ -> pure ()
-                                                  _ -> FM.recheck fm
+                                                FM.recheck fm
                                                 pure (to, fm)
                                             )
                                             (AG.files c)
+                                            
                                         let mg =
                                               [ ( nm,
                                                   ifh,
@@ -198,6 +198,7 @@ main = do
                                         putMVar sig ()
 
                                         outgoing <- traverse UTP.newUTP utp
+                                        
                                         let peers = List.nub [(hsh, TR.ip peer) | (hsh, addresses) <- magnetPeers ++ torrentPeers, peer <- addresses]
                                             connect (hsh, addr) = do
                                               result <- try (timeout 30000000 (connectToPeerWith pool outgoing (not (AG.noTcp c)) hsh addr))
@@ -205,6 +206,7 @@ main = do
                                                 Left (err :: IOException) -> hPutStrLn stderr ("Peer failed: " ++ displayException err)
                                                 Right Nothing -> hPutStrLn stderr "Peer timed out."
                                                 Right (Just ()) -> pure ()
+                                                
                                         withAsync (mapConcurrently_ connect peers) $ \_ ->
                                           unless (null tasks) (void $ waitAny tasks)
   where

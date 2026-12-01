@@ -29,13 +29,8 @@ decodeMetadata expectedHash raw = do
     _ -> Left "Invalid metadata infohash length: expected 20 (v1) or 32 (v2) bytes"
   if actualHash /= expectedHash
     then Left "Metadata infohash mismatch"
-    else do
-      torrent <- TR.decodeInfo raw
-      case (BS.length expectedHash, TR.version torrent) of
-        (20, TR.V2 _) -> Left "V1 infohash requires v1 or hybrid metadata"
-        (32, TR.V1 _) -> Left "V2 infohash requires v2 or hybrid metadata"
-        _ -> Right torrent
-
+    else TR.decodeInfo raw
+    
 data MagnetState = MagnetState
   { sig :: MVar (),
     base :: FilePath,
