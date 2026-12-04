@@ -134,8 +134,8 @@ test-suite ijwmt-test
     Network.BitTorrent.Wire
     Network.PeerPool
     Pb
-    PeerPoolSpec
     PbSpec
+    PeerPoolSpec
     System.Args
     TestSupport
     Torrent
@@ -144,6 +144,7 @@ test-suite ijwmt-test
     TrackerUDPSpec
     UTPSpec
     WebSeed
+    WebSeedSpec
     WireSpec
 
   build-depends:

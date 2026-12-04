@@ -3,8 +3,8 @@
 
 module FileManagerSpec (tests) where
 
-import Control.Concurrent.STM (readTVarIO)
 import Control.Concurrent.Async (mapConcurrently_)
+import Control.Concurrent.STM (readTVarIO)
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM_, void)
 import qualified Crypto.Hash.SHA1 as SHA1
