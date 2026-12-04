@@ -5,7 +5,6 @@
 module Torrent (callback) where
 
 import Control.Concurrent (MVar, readMVar)
-import Control.Concurrent.STM (TVar)
 import Control.Exception (try)
 import Data.BitTorrent (Torrent)
 import qualified Data.BitTorrent as TR
@@ -21,9 +20,7 @@ import FileManager (FileManager)
 import qualified FileManager as FM
 import qualified Network.BitTorrent.Wire as WI
 import Network.PeerPool (PeerHandler)
-import Network.URL (URL)
-import Pb (getBar)
-import System.Console.AsciiProgress (ProgressBar)
+import Pb (Bars, getBar)
 
 data PieceAvailability
   = Unknown
@@ -64,8 +61,8 @@ newPeerState capabilities
   where
     defaultState fast = PeerState True False True False Unknown Map.empty Map.empty fast Set.empty Set.empty Set.empty
 
-callback :: MVar () -> TVar (Map String ProgressBar) -> Torrent -> FileManager -> [URL] -> PeerHandler
-callback sig bars torrent _fm _webSeeds capabilities stream = do
+callback :: MVar () -> Bars -> Torrent -> FileManager -> PeerHandler
+callback sig bars torrent _fm capabilities stream = do
   readMVar sig
 
   let size = case TR.version torrent of

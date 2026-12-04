@@ -127,11 +127,10 @@ main =
                               torrents <- forM torrentFiles $ \to -> do
                                 fm <- FM.fromTorrent base to
                                 FM.recheck fm
-                                mapM_ (\u -> void $ async $ WB.task manager u to fm) $ BT.webSeeds to
                                 pure (to, fm)
 
                               let mg =
-                                    [ ( nm,
+                                    [ ( m, nm,
                                         ifh,
                                         state,
                                         MG.webSeed m,
@@ -166,7 +165,7 @@ main =
                               magnetPeers <-
                                 forM
                                   mg
-                                  $ \(nm, hsh, state, seeds, tra) -> do
+                                  $ \(m, nm, hsh, state, seeds, tra) -> do
                                     registerTorrent pool (BS.take 20 hsh) $ M.callback state seeds
 
                                     case nm of
@@ -175,17 +174,21 @@ main =
                                       Nothing -> putStrLn "Getting peers for a magnet"
 
                                     pl <- selectTracker (catMaybes tra)
+
+                                    unless (null $ MG.webSeed m) $ putStrLn $ "Found " ++ show (length $ MG.webSeed m) ++ " web seeds."
+                                    
                                     case pl of
                                       Just l -> do
-                                        putStrLn $ "Got some peers (" ++ show (length (TR.peers l)) ++ "), connecting."
+                                        putStrLn $ "Got " ++ show (length (TR.peers l)) ++ "peers, connecting."
                                         pure (BS.take 20 hsh, TR.peers l)
                                       Nothing ->
                                         fail "No peers found for magnet; peers are required to download metadata."
 
+
                               torrentPeers <-
                                 forM tr $
                                   \(nm, hsh, fm, tf, tra) -> do
-                                    registerTorrent pool (BS.take 20 hsh) $ T.callback sig bs tf fm (BT.webSeeds tf)
+                                    registerTorrent pool (BS.take 20 hsh) $ T.callback sig bs tf fm 
 
                                     putStrLn $ "Getting peers for your torrent \"" ++ show nm ++ "\"."
 
@@ -198,7 +201,11 @@ main =
                                           if null (BT.webSeeds tf)
                                             then "No peers found. Waiting for incoming peers."
                                             else "No peers found. Web seeds are available."
-                                      else putStrLn $ "Got some peers (" ++ show (length addresses) ++ "), connecting."
+                                      else putStrLn $ "Got " ++ show (length addresses) ++ " peers, connecting."
+
+                                    let seeds = BT.webSeeds tf
+                                    unless (null seeds) $ putStrLn $ "Found " ++ show (length seeds) ++ " web seeds."
+                                    mapM_ (\u -> void $ async $ WB.task bs manager u tf fm) seeds
 
                                     pure (BS.take 20 hsh, addresses)
 

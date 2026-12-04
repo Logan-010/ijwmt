@@ -4,6 +4,7 @@
 module FileManagerSpec (tests) where
 
 import Control.Concurrent.STM (readTVarIO)
+import Control.Concurrent.Async (mapConcurrently_)
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM_, void)
 import qualified Crypto.Hash.SHA1 as SHA1
@@ -27,6 +28,7 @@ tests =
             torrent = v2Torrent size True [("data", bytes)]
         fm <- FM.fromTorrent base torrent
         FM.writeChunk fm "data" 0 bytes
+        verified fm [0 .. (len - 1) `div` size]
         FM.recheck fm
         verified fm [0 .. (len - 1) `div` size]
     )
@@ -38,7 +40,7 @@ tests =
              fm <- FM.fromTorrent base (v2Torrent 16384 True [("data", payload 32769)])
              assertEqual False =<< FM.hasChunk fm "data" 0 1
              FM.writeChunk fm "data" 0 (payload 32769)
-             assertEqual False =<< FM.hasChunk fm "data" 0 1
+             assertEqual True =<< FM.hasChunk fm "data" 0 1
              FM.recheck fm
              assertEqual True =<< FM.hasChunk fm "data" 16383 2
              assertEqual True =<< FM.hasChunk fm "data" 32768 1
@@ -72,6 +74,121 @@ tests =
              hybrid <- FM.fromTorrent base hybridTorrent
              assertEqual True =<< FM.hasChunk hybrid ".pad/16381" 0 16381
              assertEqual False =<< FM.hasChunk hybrid ".pad/16381" 16381 1
+         ),
+         ( "file manager: incremental V2 pieces complete out of order",
+           withBase $ \base -> do
+             let bytes = payload 65537
+             fm <- FM.fromTorrent base (v2Torrent 32768 True [("data", bytes)])
+             FM.writeChunk fm "data" 16384 (BS.take 16384 (BS.drop 16384 bytes))
+             verified fm []
+             FM.writeChunk fm "data" 32768 (BS.take 32768 (BS.drop 32768 bytes))
+             verified fm [1]
+             FM.writeChunk fm "data" 0 (BS.take 16384 bytes)
+             verified fm [0, 1]
+             FM.writeChunk fm "data" 65536 (BS.drop 65536 bytes)
+             verified fm [0, 1, 2]
+             FM.writeChunk fm "data" 32768 "X"
+             verified fm [0, 2]
+             FM.writeChunk fm "data" 32768 (BS.take 1 (BS.drop 32768 bytes))
+             verified fm [0, 1, 2]
+         ),
+         ( "file manager: sparse holes do not complete zero-filled pieces",
+           withBase $ \base -> do
+             let bytes = BS.replicate 32768 0
+             fm <- FM.fromTorrent base (v2Torrent 32768 True [("data", bytes)])
+             FM.writeChunk fm "data" 32767 (BS.singleton 0)
+             verified fm []
+             FM.writeChunk fm "data" 0 (BS.take 16384 bytes)
+             verified fm []
+             FM.writeChunk fm "data" 16384 (BS.take 16383 bytes)
+             verified fm [0]
+         ),
+         ( "file manager: incremental V1 cross-file pieces",
+           withBase $ \base -> do
+             let fs = [file "a" "abc", file "b" "def"]
+                 torrent = metadata 4 (BT.V1 (BT.TorrentV1 "v1" (map SHA1.hash ["abcd", "ef"]) fs False))
+             fm <- FM.fromTorrent base torrent
+             FM.writeChunk fm "b" 1 "ef"
+             verified fm [1]
+             FM.writeChunk fm "a" 0 "abc"
+             verified fm [1]
+             FM.writeChunk fm "b" 0 "d"
+             verified fm [0, 1]
+             FM.writeChunk fm "a" 0 "X"
+             verified fm [1]
+             FM.writeChunk fm "a" 0 "a"
+             verified fm [0, 1]
+         ),
+         ( "file manager: incremental root-only V2 authenticates the completed file",
+           withBase $ \base -> do
+             let bytes = payload 65537
+             fm <- FM.fromTorrent base (v2Torrent 32768 False [("data", bytes)])
+             FM.writeChunk fm "data" 32768 (BS.take 32768 (BS.drop 32768 bytes))
+             verified fm []
+             FM.writeChunk fm "data" 0 (BS.take 32768 bytes)
+             verified fm []
+             FM.writeChunk fm "data" 65536 (BS.drop 65536 bytes)
+             verified fm [0, 1, 2]
+             FM.writeChunk fm "data" 65536 "X"
+             verified fm []
+             FM.writeChunk fm "data" 65536 (BS.drop 65536 bytes)
+             verified fm [0, 1, 2]
+         ),
+         ( "file manager: incremental root-only hybrid checks both hashes",
+           withBase $ \base -> do
+             let bytes = payload 65537
+                 torrent = case (v2Torrent 32768 False [("data", bytes)]).version of
+                   BT.V2 new -> metadata 32768 (BT.Hybrid (BT.TorrentV1 "hybrid" (map SHA1.hash (blocks 32768 bytes)) new.files True) new)
+                   _ -> error "V2 fixture"
+             fm <- FM.fromTorrent base torrent
+             FM.writeChunk fm "data" 0 (BS.take 65536 bytes)
+             verified fm []
+             FM.writeChunk fm "data" 65536 (BS.drop 65536 bytes)
+             verified fm [0, 1, 2]
+             FM.writeChunk fm "data" 0 "X"
+             verified fm []
+             FM.writeChunk fm "data" 0 (BS.take 1 bytes)
+             verified fm [0, 1, 2]
+         ),
+         ( "file manager: resumed partial pieces verify after their remaining bytes arrive",
+           withBase $ \base -> do
+             let bytes = payload 32768
+             fm <- FM.fromTorrent base (v2Torrent 32768 True [("data", bytes)])
+             BS.writeFile (fm.root </> "data") (BS.take 16384 bytes)
+             FM.recheck fm
+             verified fm []
+             FM.writeChunk fm "data" 16384 (BS.drop 16384 bytes)
+             verified fm [0]
+         ),
+         ( "file manager: concurrent writes safely complete pieces",
+           withBase $ \base -> do
+             let bytes = payload 65537
+             fm <- FM.fromTorrent base (v2Torrent 32768 True [("data", bytes)])
+             mapConcurrently_ (\offset -> FM.writeChunk fm "data" (toInteger offset) (BS.take 16384 (BS.drop offset bytes))) [32768, 0, 65536, 49152, 16384]
+             verified fm [0, 1, 2]
+         ),
+         ( "file manager: resumed root-only V2 keeps completed-piece hashes",
+           withBase $ \base -> do
+             let bytes = payload 65537
+             fm <- FM.fromTorrent base (v2Torrent 32768 False [("data", bytes)])
+             BS.writeFile (fm.root </> "data") (BS.take 65536 bytes)
+             FM.recheck fm
+             verified fm []
+             FM.writeChunk fm "data" 65536 (BS.drop 65536 bytes)
+             verified fm [0, 1, 2]
+         ),
+         ( "file manager: writes do not rescan unrelated pieces",
+           withBase $ \base -> do
+             fm <- FM.fromTorrent base (v2Torrent 16384 True [("a", "abc"), ("b", "def")])
+             FM.writeChunk fm "a" 0 "abc"
+             verified fm [0]
+             -- External changes are deliberately discovered by recheck, not
+             -- by writing to an unrelated file.
+             BS.writeFile (fm.root </> "a") "XXX"
+             FM.writeChunk fm "b" 0 "def"
+             verified fm [0, 1]
+             FM.recheck fm
+             verified fm [1]
          ),
          ( "file manager: V2 file alignment and empty files",
            withBase $ \base -> do
@@ -132,6 +249,7 @@ tests =
              let torrent = hybridTorrent
              fm <- FM.fromTorrent base torrent
              writeFiles fm [("a", "abc"), ("b", "def")]
+             verified fm [0, 1]
              FM.recheck fm
              verified fm [0, 1]
              FM.writeChunk fm "b" 0 "X"
@@ -146,6 +264,7 @@ tests =
                    _ -> error "hybrid fixture"
              fm <- FM.fromTorrent base torrent
              writeFiles fm [("a", "abc"), ("b", "def")]
+             verified fm []
              FM.recheck fm
              verified fm []
          ),
@@ -156,6 +275,7 @@ tests =
                    _ -> error "hybrid fixture"
              fm <- FM.fromTorrent base torrent
              writeFiles fm [("a", "abc"), ("b", "def")]
+             verified fm []
              FM.recheck fm
              verified fm []
          ),

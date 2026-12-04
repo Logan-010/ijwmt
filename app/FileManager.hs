@@ -4,7 +4,7 @@
 module FileManager (FileManager (..), FileMeta (..), fromTorrent, hasChunk, readChunk, writeChunk, recheck) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO, writeTVar)
+import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVarIO, writeTVar)
 import Control.Monad (forM, unless, when)
 import qualified Crypto.Hash.SHA1 as SHA1
 import qualified Crypto.Hash.SHA256 as SHA256
@@ -20,7 +20,7 @@ import qualified Data.Text as Text
 import Numeric (showHex)
 import System.Directory (createDirectoryIfMissing, makeAbsolute, pathIsSymbolicLink)
 import System.FilePath (joinPath, takeDirectory, (</>))
-import System.IO (IOMode (ReadMode, ReadWriteMode), SeekMode (AbsoluteSeek), hSeek, withBinaryFile)
+import System.IO (IOMode (ReadMode, ReadWriteMode), SeekMode (AbsoluteSeek), hFileSize, hSeek, withBinaryFile)
 import System.IO.Error (catchIOError, isDoesNotExistError)
 
 data FileManager = FileManager
@@ -28,8 +28,21 @@ data FileManager = FileManager
     metadata :: BT.Torrent,
     files :: [FileMeta],
     verified :: TVar IntSet,
+    checking :: TVar CheckState,
     lock :: MVar ()
   }
+
+-- Coverage tracks writes, not file length: sparse holes must not complete a
+-- piece. Keep computed V2 roots so root-only metadata needs no second disk pass.
+data CheckState = CheckState
+  { received :: Map.Map FilePath [(Integer, Integer)],
+    v1Valid :: IntSet,
+    v2Valid :: IntSet,
+    v2Hashes :: Map.Map Integer BS.ByteString
+  }
+
+emptyCheckState :: CheckState
+emptyCheckState = CheckState Map.empty IntSet.empty IntSet.empty Map.empty
 
 data FileMeta = FileMeta
   { path :: FilePath,
@@ -74,8 +87,9 @@ fromTorrent base metadata = do
     )
     files
   verified <- newTVarIO IntSet.empty
+  checking <- newTVarIO emptyCheckState
   lock <- newMVar ()
-  pure FileManager {root, metadata, files, verified, lock}
+  pure FileManager {root, metadata, files, verified, checking, lock}
   where
     safe t = not (Text.null t) && Text.unpack t `notElem` [".", ".."] && not (Text.any (`elem` ['/', '\\', '\0']) t)
 
@@ -123,8 +137,11 @@ readChunk FileManager {root, files, lock} relative start size = withMVar lock $ 
             `catchIOError` \err ->
               if isDoesNotExistError err then pure Nothing else ioError err
 
+-- Successful writes automatically authenticate any newly completed pieces.
+-- Hash mismatches leave pieces unverified; recheck is only needed to rescan
+-- existing data (for example on startup or after external file changes).
 writeChunk :: FileManager -> FilePath -> Integer -> BS.ByteString -> IO ()
-writeChunk FileManager {root, metadata, files, verified, lock} relative start bytes = withMVar lock $ \_ -> do
+writeChunk fm@FileManager {root, metadata, files, checking, lock} relative start bytes = withMVar lock $ \_ -> do
   file <- maybe (fail "File is not in torrent metadata") pure (find ((== relative) . path) files)
   when file.padding (fail "Cannot write to a padding file")
   let size = toInteger (BS.length bytes)
@@ -132,43 +149,123 @@ writeChunk FileManager {root, metadata, files, verified, lock} relative start by
   let p = root </> file.path
   checkPath p
   createDirectoryIfMissing True (takeDirectory p)
-  unless (BS.null bytes) $ atomically $ do
-    let first = (file.offset + start) `div` metadata.pieceLength
-        lastPiece = (file.offset + start + size - 1) `div` metadata.pieceLength
-    modifyTVar' verified (IntSet.filter (\i -> toInteger i < first || toInteger i > lastPiece))
+  let first = (file.offset + start) `div` metadata.pieceLength
+      lastPiece = (file.offset + start + size - 1) `div` metadata.pieceLength
+      touched = if BS.null bytes then [] else [first .. lastPiece]
+  invalidatePieces fm touched
   withBinaryFile p ReadWriteMode $ \handle -> do
     hSeek handle AbsoluteSeek start
     BS.hPut handle bytes
+  unless (BS.null bytes) $ do
+    state <- readTVarIO checking
+    let ranges = Map.findWithDefault [] relative state.received
+    atomically $ writeTVar checking (state {received = Map.insert relative (insertRange start (start + size) ranges) state.received})
+    checkPieces fm touched
+
+insertRange :: Integer -> Integer -> [(Integer, Integer)] -> [(Integer, Integer)]
+insertRange lo hi [] = [(lo, hi)]
+insertRange lo hi ((a, b) : rest)
+  | b < lo = (a, b) : insertRange lo hi rest
+  | hi < a = (lo, hi) : (a, b) : rest
+  | otherwise = insertRange (min lo a) (max hi b) rest
+
+covered :: CheckState -> FileMeta -> Integer -> Integer -> Bool
+covered state file start size =
+  size == 0 || file.padding
+    || any (\(lo, hi) -> lo <= start && hi >= start + size) (Map.findWithDefault [] file.path state.received)
+
+publish :: FileManager -> CheckState -> IO ()
+publish FileManager {metadata, checking, verified} state = atomically $ do
+  writeTVar checking state
+  writeTVar verified $ case metadata.version of
+    BT.V1 _ -> state.v1Valid
+    BT.V2 _ -> state.v2Valid
+    BT.Hybrid _ _ -> IntSet.intersection state.v1Valid state.v2Valid
+
+-- Called under the storage lock, before changing any bytes. Root-only V2
+-- proofs cover the whole file, so revoke them until its root matches again.
+invalidatePieces :: FileManager -> [Integer] -> IO ()
+invalidatePieces fm@FileManager {metadata, checking} touched = do
+  state <- readTVarIO checking
+  let targets = Set.fromList touched
+      rootOnly :: BT.TorrentV2 -> [Integer]
+      rootOnly torrent =
+        [ i
+        | (f, position) <- v2Layout metadata.pieceLength torrent.files,
+          f.length > metadata.pieceLength,
+          Just r <- [f.piecesRoot],
+          Map.notMember r torrent.pieceLayers,
+          let first = position `div` metadata.pieceLength,
+          let end = first + (f.length + metadata.pieceLength - 1) `div` metadata.pieceLength,
+          any (\i -> i >= first && i < end) touched,
+          i <- [first .. end - 1]
+        ]
+      extra = case metadata.version of
+        BT.V1 _ -> []
+        BT.V2 t -> rootOnly t
+        BT.Hybrid _ t -> rootOnly t
+      v2Targets = Set.union targets (Set.fromList extra)
+  publish fm (state
+    { v1Valid = IntSet.filter (\i -> Set.notMember (toInteger i) targets) state.v1Valid,
+      v2Valid = IntSet.filter (\i -> Set.notMember (toInteger i) v2Targets) state.v2Valid,
+      v2Hashes = Map.withoutKeys state.v2Hashes targets
+    })
+
+-- Only touched, fully received pieces are read and hashed. Other pieces and
+-- previously computed hashes remain untouched.
+checkPieces :: FileManager -> [Integer] -> IO ()
+checkPieces fm@FileManager {root, metadata, files, checking} targets = do
+  state <- readTVarIO checking
+  old <- case metadata.version of
+    BT.V1 t -> recheckV1 root metadata files t.pieceHashes state targets
+    BT.Hybrid t _ -> recheckV1 root metadata files t.pieceHashes state targets
+    _ -> pure IntSet.empty
+  (new, hashes) <- case metadata.version of
+    BT.V2 t -> recheckV2 root metadata files t state targets
+    BT.Hybrid _ t -> recheckV2 root metadata files t state targets
+    _ -> pure (IntSet.empty, state.v2Hashes)
+  publish fm (state
+    { v1Valid = IntSet.union state.v1Valid old,
+      v2Valid = IntSet.union state.v2Valid new,
+      v2Hashes = hashes
+    })
 
 recheck :: FileManager -> IO ()
-recheck FileManager {root, metadata, files, verified, lock} = withMVar lock $ \_ -> do
+recheck fm@FileManager {root, metadata, files, lock} = withMVar lock $ \_ -> do
   -- Never retain stale verification if metadata validation or disk IO fails.
-  atomically (writeTVar verified IntSet.empty)
+  publish fm emptyCheckState
   validateMetadata metadata
-  valid <- case metadata.version of
-    BT.V1 t -> recheckV1 root metadata files t.pieceHashes
-    BT.V2 t -> recheckV2 root metadata files t
-    BT.Hybrid t v2 -> do
-      old <- recheckV1 root metadata files t.pieceHashes
-      new <- recheckV2 root metadata files v2
-      pure (IntSet.intersection old new)
-  atomically (writeTVar verified valid)
+  ranges <- forM files $ \file -> do
+    size <- if file.padding then pure file.fileSize else do
+      let p = root </> file.path
+      checkPath p
+      withBinaryFile p ReadMode hFileSize `catchIOError` \err ->
+        if isDoesNotExistError err then pure 0 else ioError err
+    pure (file.path, [(0, min file.fileSize size) | size > 0])
+  publish fm (emptyCheckState {received = Map.fromList ranges})
+  let count = case metadata.version of
+        BT.V1 t -> toInteger (length t.pieceHashes)
+        BT.Hybrid t _ -> toInteger (length t.pieceHashes)
+        BT.V2 t -> sum [(f.length + metadata.pieceLength - 1) `div` metadata.pieceLength | f <- t.files]
+  checkPieces fm [0 .. count - 1]
 
-recheckV1 :: FilePath -> BT.Torrent -> [FileMeta] -> [BS.ByteString] -> IO IntSet
-recheckV1 root metadata files hashes = do
+recheckV1 :: FilePath -> BT.Torrent -> [FileMeta] -> [BS.ByteString] -> CheckState -> [Integer] -> IO IntSet
+recheckV1 root metadata files hashes state targets = do
   let total = sum (map fileSize files)
-  valid <- forM (zip [0 ..] hashes) $ \(i, expected) -> do
-    let start = toInteger i * metadata.pieceLength
+  valid <- forM targets $ \i -> do
+    let start = i * metadata.pieceLength
         end = min total (start + metadata.pieceLength)
-    blocks <- forM files $ \f -> do
-      let lo = max start f.offset
-          hi = min end (f.offset + f.fileSize)
-          size = fromInteger (max 0 (hi - lo))
-      if size == 0
-        then pure (Just BS.empty)
-        else readRange root f (lo - f.offset) size
+        ranges = [(f, lo - f.offset, hi - lo)
+                 | f <- files,
+                   let lo = max start f.offset,
+                   let hi = min end (f.offset + f.fileSize),
+                   hi > lo]
+    blocks <- if all (\(f, offset, size) -> covered state f offset size) ranges
+      then forM ranges $ \(f, offset, size) -> readRange root f offset (fromInteger size)
+      else pure [Nothing]
     pure $ case sequence blocks of
-      Just bytes | SHA1.hash (BS.concat bytes) == expected -> Just i
+      Just bytes | expected : _ <- drop (fromInteger i) hashes,
+                   SHA1.hash (BS.concat bytes) == expected -> Just (fromInteger i)
       _ -> Nothing
   pure (IntSet.fromList (catMaybes valid))
 
@@ -265,44 +362,52 @@ validateMetadata metadata = do
               (merkleRoot (treeWidth count) (piecePad size) hs == r)
               (fail "V2 piece layer does not match pieces root")
 
-recheckV2 :: FilePath -> BT.Torrent -> [FileMeta] -> BT.TorrentV2 -> IO IntSet
-recheckV2 root metadata files torrent = do
-  valid <- forM (v2Layout size torrent.files) $ \(entry, position) ->
-    if entry.length == 0
-      then pure []
+recheckV2 :: FilePath -> BT.Torrent -> [FileMeta] -> BT.TorrentV2 -> CheckState -> [Integer] -> IO (IntSet, Map.Map Integer BS.ByteString)
+recheckV2 root metadata files torrent state targets = do
+  results <- forM (v2Layout size torrent.files) $ \(entry, position) -> do
+    let count = (entry.length + size - 1) `div` size
+        first = position `div` size
+        selected = Set.toAscList (Set.filter (\i -> i >= first && i < first + count) wanted)
+    if null selected
+      then pure ([], Map.empty)
       else do
         file <-
           maybe
             (fail "V2 file is not in storage layout")
             pure
             (find ((== joinPath (map Text.unpack entry.path)) . path) files)
-        let count = (entry.length + size - 1) `div` size
-            first = position `div` size
-        hashes <- forM [0 .. count - 1] $ \i -> do
-          let start = i * size
+        hashes <- forM selected $ \index -> do
+          let start = (index - first) * size
               len = min size (entry.length - start)
               width = if entry.length <= size then treeWidth ((len + 16383) `div` 16384) else size `div` 16384
-          bytes <- readRange root file start (fromInteger len)
+          bytes <- if covered state file start len
+            then readRange root file start (fromInteger len)
+            else pure Nothing
           case bytes of
             Nothing -> pure Nothing
             Just content -> do
               -- Force each root before reading the next piece so lazy hashes
               -- do not retain the contents of the entire file in memory.
               let h = merkleRoot width zeroHash (blockHashes content)
-              h `seq` pure (Just h)
-        let indices = [fromInteger first .. fromInteger (first + count - 1)]
-        pure $ case entry.piecesRoot of
-          Nothing -> [] -- Rejected by validateMetadata.
-          Just r -> case Map.lookup r torrent.pieceLayers of
-            Just expected
-              | entry.length > size ->
-                  [i | (i, Just h, e) <- zip3 indices hashes expected, h == e]
-            _ -> case sequence hashes of
-              Just hs | merkleRoot (treeWidth count) (piecePad size) hs == r -> indices
-              _ -> []
-  pure (IntSet.fromList (concat valid))
+              h `seq` pure (Just (index, h))
+        let computed = Map.fromList (catMaybes hashes)
+            cached = Map.union computed state.v2Hashes
+            indices = [first .. first + count - 1]
+            valid = case entry.piecesRoot of
+              Nothing -> [] -- Rejected by validateMetadata.
+              Just r -> case Map.lookup r torrent.pieceLayers of
+                Just expected
+                  | entry.length > size ->
+                      [fromInteger i | (i, h) <- Map.toList computed,
+                                       e : _ <- [drop (fromInteger (i - first)) expected], h == e]
+                _ -> case traverse (`Map.lookup` cached) indices of
+                  Just hs | merkleRoot (treeWidth count) (piecePad size) hs == r -> map fromInteger indices
+                  _ -> []
+        pure (valid, computed)
+  pure (IntSet.fromList (concatMap fst results), Map.unions (map snd results ++ [state.v2Hashes]))
   where
     size = metadata.pieceLength
+    wanted = Set.fromList targets
     blockHashes bytes
       | BS.null bytes = []
       | otherwise = SHA256.hash (BS.take 16384 bytes) : blockHashes (BS.drop 16384 bytes)

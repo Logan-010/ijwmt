@@ -7,7 +7,6 @@ module Magnet (callback, newState, decodeMetadata) where
 import Control.Concurrent (MVar, readMVar)
 import Control.Concurrent.Async (async)
 import Control.Concurrent.MVar (modifyMVar, newMVar)
-import Control.Concurrent.STM (TVar)
 import Control.Monad (forM, unless, void, when)
 import qualified Crypto.Hash.SHA1 as SHA1
 import qualified Crypto.Hash.SHA256 as SHA256
@@ -16,14 +15,13 @@ import qualified Data.BitTorrent.Extension as EX
 import qualified Data.BitTorrent.Wire as WE
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Map (Map)
 import qualified Data.Map.Strict as Map
 import qualified FileManager as FM
 import qualified Network.BitTorrent.Wire as WN
 import Network.HTTP.Client (Manager)
 import Network.PeerPool (PeerHandler)
 import Network.URL (URL)
-import System.Console.AsciiProgress (ProgressBar)
+import Pb (Bars)
 import qualified Torrent as T
 import qualified WebSeed as WB
 import qualified Data.BitTorrent as BT
@@ -49,11 +47,11 @@ data MagnetState = MagnetState
     client :: Manager,
     base :: FilePath,
     infoHashes :: [ByteString],
-    bars :: TVar (Map String ProgressBar),
+    bars :: Bars,
     ready :: MVar (Maybe FM.FileManager)
   }
 
-newState :: MVar () -> Manager -> FilePath -> [ByteString] -> TVar (Map String ProgressBar) -> IO MagnetState
+newState :: MVar () -> Manager -> FilePath -> [ByteString] -> Bars -> IO MagnetState
 newState sig manager base infoHashes bars = MagnetState sig manager base infoHashes bars <$> newMVar Nothing
 
 callback :: MagnetState -> [URL] -> PeerHandler
@@ -79,10 +77,10 @@ callback MagnetState {sig, client, base, infoHashes, bars, ready} webSeeds capab
         Nothing -> do
           fm <- FM.fromTorrent base info
           FM.recheck fm
-          mapM_ (\u -> void $ async $ WB.task client u info fm) $ BT.webSeeds info
+          mapM_ (\u -> void $ async $ WB.task bars client u info fm) $ BT.webSeeds info
           pure (Just fm, fm)
   let info = FM.metadata manager
-  T.callback sig bars info manager webSeeds capabilities stream
+  T.callback sig bars info manager capabilities stream
   where
     handshake =
       WN.recvMessage stream >>= \case

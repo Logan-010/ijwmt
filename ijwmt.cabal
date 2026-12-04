@@ -135,6 +135,7 @@ test-suite ijwmt-test
     Network.PeerPool
     Pb
     PeerPoolSpec
+    PbSpec
     System.Args
     TestSupport
     Torrent
