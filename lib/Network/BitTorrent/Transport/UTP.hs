@@ -50,6 +50,7 @@ localPort manager = NS.socketPort (socket manager)
 -- The sender and timer are shared too: no worker thread is needed per peer.
 data UTPSocket = UTPSocket
   { socket :: Socket,
+    socketIPv6 :: Bool,
     connections :: TVar (Map.Map Key UTP),
     reservations :: TVar (Set.Set Key),
     accepting :: TBQueue UTP,
@@ -139,6 +140,10 @@ randomWord16 = BS.foldl' (\n byte -> n * 256 + fromIntegral byte) 0 <$> getEntro
 -- manager may receive from it. IPv4 and IPv6 use the same implementation.
 newUTPSocket :: Socket -> IO UTPSocket
 newUTPSocket sock = mask $ \_ -> do
+  bound <- NS.getSocketName sock
+  let ipv6 = case bound of
+        NS.SockAddrInet6 {} -> True
+        _ -> False
   -- A shared socket's kernel buffer must hold bursts from more than one peer.
   -- Preserve larger caller-supplied buffers; the OS may cap these requests.
   forM_ [NS.RecvBuffer, NS.SendBuffer] $ \option -> do
@@ -159,7 +164,7 @@ newUTPSocket sock = mask $ \_ -> do
   reader <- start dispatchPackets
   sender <- start sendPackets `onException` killThread reader
   timer <- start maintainConnections `onException` (killThread reader >> killThread sender)
-  let manager = UTPSocket sock routes reserved pending packets failure [reader, sender, timer]
+  let manager = UTPSocket sock ipv6 routes reserved pending packets failure [reader, sender, timer]
   putMVar ready manager
   pure manager
 
@@ -225,7 +230,27 @@ newStream manager peer outgoingId incomingId syn state = do
   cell <- newTVarIO state
   reader <- newMVar ()
   writer <- newMVar ()
-  pure (UTP manager peer outgoingId incomingId syn cell reader writer)
+  pure (UTP manager (normalizePeer peer) outgoingId incomingId syn cell reader writer)
+
+-- IPv4-mapped IPv6 replies and tracker-supplied IPv4 addresses identify the
+-- same endpoint. Use IPv4 internally, including for connection ID reservations.
+normalizePeer :: SockAddr -> SockAddr
+normalizePeer peer@(NS.SockAddrInet6 port _ host _) =
+  case NS.hostAddress6ToTuple host of
+    (0, 0, 0, 0, 0, 0xffff, hi, lo) -> NS.SockAddrInet port $
+      NS.tupleToHostAddress (fromIntegral (hi `div` 256), fromIntegral hi,
+        fromIntegral (lo `div` 256), fromIntegral lo)
+    _ -> peer
+normalizePeer peer = peer
+
+-- Send mapped addresses explicitly on IPv6 sockets rather than relying on
+-- platform-specific support for sendto(AF_INET) on an AF_INET6 socket.
+wirePeer :: UTPSocket -> SockAddr -> SockAddr
+wirePeer manager (NS.SockAddrInet port host) | socketIPv6 manager =
+  let (a, b, c, d) = NS.hostAddressToTuple host
+      word x y = fromIntegral x * 256 + fromIntegral y
+   in NS.SockAddrInet6 port 0 (NS.tupleToHostAddress6 (0, 0, 0, 0, 0, 0xffff, word a b, word c d)) 0
+wirePeer _ peer = peer
 
 -- | Create a handle for connecting or accepting on a shared socket. This
 -- handle is not a connected stream; use the stream returned by 'connectUTP'
@@ -372,7 +397,7 @@ sendPackets manager = do
     case encodePacket packet { timestamp = fromIntegral now } of
       Left err -> forM_ owner $ \stream -> atomically (failStream stream err)
       Right raw -> do
-        result <- tryIOError (NSB.sendTo (socket manager) raw peer)
+        result <- tryIOError (NSB.sendTo (socket manager) raw (wirePeer manager peer))
         case result of
           Left err -> forM_ owner $ \stream -> atomically (failStream stream (displayException err))
           Right _ -> pure ()
@@ -380,7 +405,8 @@ sendPackets manager = do
 
 dispatchPackets :: UTPSocket -> IO ()
 dispatchPackets manager = do
-  (raw, peer) <- NSB.recvFrom (socket manager) 65535
+  (raw, source) <- NSB.recvFrom (socket manager) 65535
+  let peer = normalizePeer source
   case decodePacket raw of
     Left _ -> pure ()
     Right packet -> do
@@ -417,7 +443,8 @@ receiveSyn manager peer syn now = do
       _ -> pure ()
     Nothing -> do
       seqNr <- randomWord16
-      let state = (newConnection now Connected (seqNr + 1) seqNr (sequenceNumber syn) (windowSize syn))
+      -- STATE advertises the next sequence number but does not consume it.
+      let state = (newConnection now Connected seqNr (seqNr - 1) (sequenceNumber syn) (windowSize syn))
             { replyDelay = fromIntegral now - timestamp syn }
       stream <- newStream manager peer (connectionId syn) (connectionId syn + 1)
         (Just (sequenceNumber syn, seqNr)) state
@@ -450,7 +477,7 @@ handlePacket stream packet now = do
     Failed _ -> pure ()
     _ | packetType packet == Reset -> failStream stream "uTP connection reset"
     Connecting -> when (packetType packet == State && acknowledgementNumber packet == 1) $ do
-      let established = state { phase = Connected, receivedSequence = sequenceNumber packet, handshakeConfirmed = True }
+      let established = state { phase = Connected, receivedSequence = sequenceNumber packet - 1, handshakeConfirmed = True }
       writeTVar (connection stream) (acknowledge now packet (measureDelay now packet established))
       -- Confirm the passive handshake even when the application has no data.
       queueState stream

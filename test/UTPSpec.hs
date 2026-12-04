@@ -4,11 +4,12 @@ module UTPSpec (tests) where
 
 import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar
-import Control.Exception (SomeException, bracket, finally, throwIO, try)
+import Control.Exception (SomeException, bracket, finally, onException, throwIO, try)
 import Control.Monad (foldM, forM, forM_, void)
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
+import Data.Word (Word16)
 import Network.BitTorrent (PeerStream (..))
 import Network.BitTorrent.Transport.UTP
 import Network.Socket (Family (AF_INET), SockAddr (..), Socket, SocketType (Datagram), defaultProtocol, tupleToHostAddress)
@@ -31,6 +32,10 @@ tests =
     ("uTP: reject invalid encoder extension", assertLeft (encodePacket packet {extensions = [(0, "")]})),
     ("uTP: reject oversized encoder extension", assertLeft (encodePacket packet {extensions = [(2, BS.replicate 256 0)]})),
     ("uTP: bidirectional multi-packet stream", bounded streamTest),
+    ("uTP: handshake STATE sequence zero wraps acknowledgement", bounded zeroHandshakeTest),
+    ("uTP: dual-stack socket connects to IPv4 and mapped peers", bounded dualStackConnectTest),
+    ("uTP: dual-stack socket accepts IPv4 peers", bounded dualStackAcceptTest),
+    ("uTP: native IPv6 stream", bounded ipv6Test),
     ("uTP: retransmission, exact reads, duplicates and sequence wrap", bounded receiveTest),
     ("uTP: retransmit lost DATA acknowledgement", bounded retransmitTest),
     ("uTP: FIN and EOF", bounded finishTest),
@@ -105,6 +110,66 @@ withUTPManager use = withSocket $ \sock ->
     handle <- newUTP manager
     use manager handle sock
 
+withIPv6Manager :: (UTP -> Socket -> IO a) -> IO a
+withIPv6Manager use = bracket create NS.close $ \sock ->
+  bracket (newUTPSocket sock) closeUTPSocket $ \manager -> do
+    handle <- newUTP manager
+    use handle sock
+  where
+    create = do
+      sock <- NS.socket NS.AF_INET6 Datagram defaultProtocol
+      ( do
+          NS.setSocketOption sock NS.IPv6Only 0
+          NS.bind sock (SockAddrInet6 0 0 (0, 0, 0, 0) 0)
+          pure sock
+        )
+        `onException` NS.close sock
+
+exchangePingPong :: UTP -> UTP -> IO ()
+exchangePingPong client server = do
+  writeBytes client "ping"
+  assertEqual "ping" =<< readBytes server 4
+  writeBytes server "pong"
+  assertEqual "pong" =<< readBytes client 4
+
+dualStackConnectTest :: IO ()
+dualStackConnectTest = withUTPSocket $ \server sock -> withIPv6Manager $ \client _ -> do
+  peer <- NS.getSocketName sock
+  port <- NS.socketPort sock
+  let mapped = SockAddrInet6 port 0 (NS.tupleToHostAddress6 (0, 0, 0, 0, 0, 0xffff, 0x7f00, 1)) 0
+  forM_ [peer, mapped] $ \target -> do
+    outgoing <- connectUTP client target
+    incoming <- acceptUTP server
+    ( do
+        assertEqual peer (peerAddress outgoing)
+        exchangePingPong outgoing incoming
+      )
+      `finally` (abortUTP outgoing >> abortUTP incoming)
+
+dualStackAcceptTest :: IO ()
+dualStackAcceptTest = withIPv6Manager $ \server sock -> withUTPSocket $ \client clientSocket -> do
+  port <- NS.socketPort sock
+  peer <- NS.getSocketName clientSocket
+  outgoing <- connectUTP client (SockAddrInet port (tupleToHostAddress (127, 0, 0, 1)))
+  incoming <- acceptUTP server
+  ( do
+      assertEqual peer (peerAddress incoming)
+      exchangePingPong outgoing incoming
+    )
+    `finally` (abortUTP outgoing >> abortUTP incoming)
+
+ipv6Test :: IO ()
+ipv6Test = withIPv6Manager $ \server sock -> withIPv6Manager $ \client _ -> do
+  port <- NS.socketPort sock
+  let peer = SockAddrInet6 port 0 (0, 0, 0, 1) 0
+  outgoing <- connectUTP client peer
+  incoming <- acceptUTP server
+  ( do
+      assertEqual peer (peerAddress outgoing)
+      exchangePingPong outgoing incoming
+    )
+    `finally` (abortUTP outgoing >> abortUTP incoming)
+
 streamTest :: IO ()
 streamTest = withUTPSocket $ \server serverSocket -> withUTPSocket $ \client _ -> do
   peer <- NS.getSocketName serverSocket
@@ -137,9 +202,12 @@ streamTest = withUTPSocket $ \server serverSocket -> withUTPSocket $ \client _ -
       `finally` (abortUTP sender >> abortUTP receiver)
 
 -- An independent UDP endpoint supplies headers rather than using our codec for
--- the SYN response: the initial STATE consumes a sequence number, unlike ACKs.
+-- the SYN response: STATE advertises the first DATA sequence, without consuming it.
 withClient :: (UTP -> Socket -> SockAddr -> Packet -> IO ()) -> IO ()
-withClient use = withSocket $ \server -> withUTPSocket $ \client _ -> do
+withClient = withClientSequence 65535
+
+withClientSequence :: Word16 -> (UTP -> Socket -> SockAddr -> Packet -> IO ()) -> IO ()
+withClientSequence seqNr use = withSocket $ \server -> withUTPSocket $ \client _ -> do
   peer <- NS.getSocketName server
   withWorker (connectUTP client peer) $ \connected -> do
     (raw, source) <- NSB.recvFrom server 65535
@@ -150,13 +218,20 @@ withClient use = withSocket $ \server -> withUTPSocket $ \client _ -> do
           BS.pack [0x21, 0]
             <> BS.take 2 (BS.drop 2 raw)
             <> BS.replicate 8 0
-            <> BS.pack [0, 16, 0, 0, 255, 254]
+            <> BS.pack [0, 16, 0, 0, fromIntegral (seqNr `div` 256), fromIntegral seqNr]
             <> BS.take 2 (BS.drop 16 raw)
     void (NSB.sendTo server response source)
     stream <- connected
     confirmation <- receiveType server State
-    assertEqual 65534 (acknowledgementNumber confirmation)
+    assertEqual (seqNr - 1) (acknowledgementNumber confirmation)
     use stream server source syn `finally` abortUTP stream
+
+zeroHandshakeTest :: IO ()
+zeroHandshakeTest = withClientSequence 0 $ \stream sock peer syn -> do
+  send sock peer (incomingPacket syn) {sequenceNumber = 0, payload = "first"}
+  ack <- receiveType sock State
+  assertEqual 0 (acknowledgementNumber ack)
+  assertEqual "first" =<< readBytes stream 5
 
 send :: Socket -> SockAddr -> Packet -> IO ()
 send sock peer pkt = do
@@ -287,7 +362,7 @@ acceptTest = withUTPSocket $ \server serverSocket -> withSocket $ \client -> do
         assertEqual (sequenceNumber state) (sequenceNumber duplicate)
         withWorker (writeBytes stream "hello") $ \sent -> do
           body <- receiveType client Data
-          assertEqual (sequenceNumber state + 1) (sequenceNumber body)
+          assertEqual (sequenceNumber state) (sequenceNumber body)
           assertEqual 65535 (connectionId body)
           send
             client

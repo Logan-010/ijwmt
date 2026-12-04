@@ -141,6 +141,7 @@ test-suite ijwmt-test
     WireSpec
 
   build-depends:
+    , ascii-progress
     , async
     , base               >=4.20.2.0 && <4.22
     , base16-bytestring

@@ -53,14 +53,14 @@ openStreams utp tcp addr = do
   stream <- case utp of
     Nothing -> pure Nothing
     Just u ->
-      try (timeout 3000000 (connectUTP u addr)) >>= \case
+      try (timeout 10000000 (connectUTP u addr)) >>= \case
         Left (_ :: IOError) -> pure Nothing
         Right v -> pure v
   case stream of
     Just u -> pure (AnyPeerStream u, closeUTP u)
     Nothing
       | tcp -> do
-          t <- timeout 5000000 (connectTCP addr) >>= maybe (fail "TCP connection timed out") pure
+          t <- timeout 10000000 (connectTCP addr) >>= maybe (fail "TCP connection timed out") pure
           pure (AnyPeerStream t, close (inner t))
       | otherwise -> fail "Could not connect to peer"
 
@@ -71,14 +71,14 @@ connectToPeerWith :: PeerPool -> Maybe UTP -> Bool -> ByteString -> SockAddr -> 
 connectToPeerWith pool@(PeerPool _ workers peerId) utp tcp infoHash addr =
   bracket_ (waitQSem workers) (signalQSem workers) $ do
     encrypted <- bracket (openStreams utp tcp addr) snd $ \(stream, _) ->
-      try (timeout 3000000 (initiate infoHash stream)) >>= \case
+      try (timeout 15000000 (initiate infoHash stream)) >>= \case
         Left (_ :: IOError) -> pure False
         Right Nothing -> pure False
         Right (Just m) -> run (AnyPeerStream m) >> pure True
     unless encrypted (bracket (openStreams utp tcp addr) snd (run . fst))
   where
     run peer = do
-      result <- timeout 5000000 $ do
+      result <- timeout 15000000 $ do
         either fail (writeBytes peer) (encodeHandshake reserved infoHash peerId)
         (_, remoteHash, _) <- readBytes peer 68 >>= either fail pure . decodeHandshake
         unless (remoteHash == infoHash) (fail "Peer info hash does not match handshake")
@@ -99,7 +99,7 @@ acceptTask pool@(PeerPool torrents workers peerId) acceptPeer closePeer =
     waitQSem workers
     peer <- restore acceptPeer `onException` signalQSem workers
     let work = do
-          result <- timeout 10000000 $ do
+          result <- timeout 20000000 $ do
             response <- respond (\key -> Map.lookup key . snd <$> readTVarIO torrents) peer
             let (expected, stream) = case response of
                   Nothing -> (Nothing, AnyPeerStream peer)

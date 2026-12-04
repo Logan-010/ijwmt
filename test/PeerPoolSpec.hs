@@ -38,7 +38,9 @@ bounded :: IO () -> IO ()
 bounded action = timeout 5000000 action >>= maybe (fail "Peer pool test timed out") pure
 
 fallbackBounded :: IO () -> IO ()
-fallbackBounded action = timeout 12000000 action >>= maybe (fail "Peer fallback test timed out") pure
+-- Two uTP attempts (10s each) and an unanswered MSE negotiation (15s),
+-- with headroom for the successful TCP/plaintext handshake.
+fallbackBounded action = timeout 45000000 action >>= maybe (fail "Peer fallback test timed out") pure
 
 -- Keep UDP open without servicing it to model a peer that silently drops uTP.
 -- Likewise, keep the first TCP connection open without answering MSE.
