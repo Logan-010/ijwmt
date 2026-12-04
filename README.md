@@ -17,7 +17,7 @@ Purely functional minimalist BitTorrent client in your terminal
 ### Client
 
 - [x] V2 FileManager validation
-- [ ] Web seed task
+- [x] Web seed task
 - [ ] Torrent callback
 - [ ] Configurable encryption (?)
 

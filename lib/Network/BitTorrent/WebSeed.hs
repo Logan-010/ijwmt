@@ -29,7 +29,7 @@ fetch ::
   Manager ->
   URL ->
   Integer ->
-  Int ->
+  Integer ->
   IO (Maybe ByteString)
 fetch manager url offset len
   | offset < 0 || len <= 0 = pure Nothing
@@ -67,7 +67,7 @@ fetch manager url offset len
 
         pure $
           if responseStatus res == status206
-            && BS.length body == len
+            && BS.length body == fromInteger len
             && validRange
             then Just body
             else Nothing
@@ -82,7 +82,6 @@ fetchFile ::
   Bool ->
   String ->
   Integer ->
-  Int ->
+  Integer ->
   IO (Maybe ByteString)
-fetchFile manager url multiFile file offset len =
-  fetch manager (resolveFile url multiFile file) offset len
+fetchFile manager url multiFile file = fetch manager (resolveFile url multiFile file)

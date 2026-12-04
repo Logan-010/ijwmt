@@ -6,7 +6,7 @@ module Main (main) where
 import Control.Concurrent (newEmptyMVar, putMVar)
 import Control.Concurrent.Async (async, cancel, mapConcurrently_, waitAny, withAsync)
 import Control.Exception (Handler (..), IOException, bracket, catches, displayException, onException)
-import Control.Monad (forM, unless, void, (>=>), when)
+import Control.Monad (forM, unless, void, when, (>=>))
 import Data.BitTorrent (TorrentV1 (infoHash), TorrentV2 (infoHash))
 import qualified Data.BitTorrent as BT
 import qualified Data.BitTorrent.Bencode as BE
@@ -37,7 +37,7 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Error (tryIOError)
 import System.Timeout (timeout)
 import qualified Torrent as T
-import qualified WebSeed
+import qualified WebSeed as WB
 
 firstSuccessful :: Int -> [IO a] -> IO (Maybe a)
 firstSuccessful deadline = go (1 :: Int)
@@ -119,24 +119,22 @@ main =
                               let base = fromMaybe "." (AG.out c)
 
                               magnets <-
-                                mapM
-                                  ( \m -> do
-                                      let hashes = List.nub [case topic of V1 b -> b; V2 b -> b | topic <- MG.topic m]
-                                      state <- M.newState sig base hashes bs
-                                      pure (m, state, hashes)
-                                  )
-                                  (AG.magnets c)
+                                forM (AG.magnets c) $
+                                  \m -> do
+                                    let hashes = List.nub [case topic of V1 b -> b; V2 b -> b | topic <- MG.topic m]
+                                    state <- M.newState sig manager base hashes bs
+                                    pure (m, state, hashes)
                               torrents <- forM torrentFiles $ \to -> do
                                 fm <- FM.fromTorrent base to
                                 FM.recheck fm
-                                void $ async (WebSeed.task to fm)
+                                mapM_ (\u -> void $ async $ WB.task manager u to fm) $ BT.webSeeds to
                                 pure (to, fm)
 
                               let mg =
                                     [ ( nm,
-                                         ifh,
-                                         state,
-                                         MG.webSeed m,
+                                        ifh,
+                                        state,
+                                        MG.webSeed m,
                                         [ TR.new manager url ifh peerId port 0 0 1 Started True 50
                                         | url <- MG.trackerUrl m
                                         ]
@@ -150,7 +148,7 @@ main =
                                     [ ( nm,
                                         ifh,
                                         fm,
-                                         to,
+                                        to,
                                         [ TR.new manager url ifh peerId port 0 0 remaining Started True 50
                                         | url <-
                                             List.concat $
@@ -166,45 +164,43 @@ main =
                                     ]
 
                               magnetPeers <-
-                                mapM
-                                  ( \(nm, hsh, state, seeds, tra) -> do
-                                      registerTorrent pool (BS.take 20 hsh) $ M.callback state seeds
-
-                                      case nm of
-                                        Just n ->
-                                          putStrLn $ "Getting peers for your magnet \"" ++ n ++ "\"."
-                                        Nothing -> putStrLn "Getting peers for a magnet"
-
-                                      pl <- selectTracker (catMaybes tra)
-                                      case pl of
-                                        Just l -> do
-                                          putStrLn $ "Got some peers (" ++ show (length (TR.peers l)) ++ "), connecting."
-                                          pure (BS.take 20 hsh, TR.peers l)
-                                        Nothing ->
-                                          fail "No peers found for magnet; peers are required to download metadata."
-                                  )
+                                forM
                                   mg
+                                  $ \(nm, hsh, state, seeds, tra) -> do
+                                    registerTorrent pool (BS.take 20 hsh) $ M.callback state seeds
+
+                                    case nm of
+                                      Just n ->
+                                        putStrLn $ "Getting peers for your magnet \"" ++ n ++ "\"."
+                                      Nothing -> putStrLn "Getting peers for a magnet"
+
+                                    pl <- selectTracker (catMaybes tra)
+                                    case pl of
+                                      Just l -> do
+                                        putStrLn $ "Got some peers (" ++ show (length (TR.peers l)) ++ "), connecting."
+                                        pure (BS.take 20 hsh, TR.peers l)
+                                      Nothing ->
+                                        fail "No peers found for magnet; peers are required to download metadata."
 
                               torrentPeers <-
-                                mapM
-                                  ( \(nm, hsh, fm, tf, tra) -> do
-                                      registerTorrent pool (BS.take 20 hsh) $ T.callback sig bs tf fm (BT.webSeeds tf)
+                                forM tr $
+                                  \(nm, hsh, fm, tf, tra) -> do
+                                    registerTorrent pool (BS.take 20 hsh) $ T.callback sig bs tf fm (BT.webSeeds tf)
 
-                                      putStrLn $ "Getting peers for your torrent \"" ++ show nm ++ "\"."
+                                    putStrLn $ "Getting peers for your torrent \"" ++ show nm ++ "\"."
 
-                                      pl <- selectTracker (catMaybes tra)
+                                    pl <- selectTracker (catMaybes tra)
 
-                                      let addresses = maybe [] TR.peers pl
-                                      if null addresses
-                                        then putStrLn $
+                                    let addresses = maybe [] TR.peers pl
+                                    if null addresses
+                                      then
+                                        putStrLn $
                                           if null (BT.webSeeds tf)
                                             then "No peers found. Waiting for incoming peers."
                                             else "No peers found. Web seeds are available."
-                                        else putStrLn $ "Got some peers (" ++ show (length addresses) ++ "), connecting."
+                                      else putStrLn $ "Got some peers (" ++ show (length addresses) ++ "), connecting."
 
-                                      pure (BS.take 20 hsh, addresses)
-                                  )
-                                  tr
+                                    pure (BS.take 20 hsh, addresses)
 
                               putMVar sig ()
 

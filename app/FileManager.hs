@@ -89,18 +89,18 @@ checkPath p = do
   unless (parent == p) (checkPath parent)
 
 -- A range is available only when every piece it overlaps has been verified.
-hasChunk :: FileManager -> FilePath -> Integer -> Int -> IO Bool
+hasChunk :: FileManager -> FilePath -> Integer -> Integer -> IO Bool
 hasChunk FileManager {metadata, files, verified} relative start size =
   case find ((== relative) . path) files of
     Nothing -> pure False
     Just file
-      | start < 0 || size < 0 || start > file.fileSize || toInteger size > file.fileSize - start -> pure False
+      | start < 0 || size < 0 || start > file.fileSize || size > file.fileSize - start -> pure False
       | size == 0 || file.padding -> pure True
       | otherwise -> do
           pieces <- readTVarIO verified
           let first = (file.offset + start) `div` metadata.pieceLength
-              lastPiece = (file.offset + start + toInteger size - 1) `div` metadata.pieceLength
-          pure (all (\i -> i <= toInteger (maxBound :: Int) && IntSet.member (fromInteger i) pieces) [first .. lastPiece])
+              lastPiece = (file.offset + start + size - 1) `div` metadata.pieceLength
+          pure (all (\i -> i <= toInteger (maxBound :: Int) && IntSet.member (fromInteger i) pieces) [first..lastPiece])
 
 readChunk :: FileManager -> FilePath -> Integer -> Int -> IO (Maybe BS.ByteString)
 readChunk FileManager {root, files, lock} relative start size = withMVar lock $ \_ ->

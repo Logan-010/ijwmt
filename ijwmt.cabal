@@ -130,8 +130,10 @@ test-suite ijwmt-test
     Network.BitTorrent.Transport.UTP
     Network.BitTorrent.Transport.UTP.Packet
     Network.BitTorrent.Util
+    Network.BitTorrent.WebSeed
     Network.BitTorrent.Wire
     Network.PeerPool
+    Pb
     PeerPoolSpec
     System.Args
     TestSupport
@@ -140,8 +142,8 @@ test-suite ijwmt-test
     TrackerHTTPSpec
     TrackerUDPSpec
     UTPSpec
-    WireSpec
     WebSeed
+    WireSpec
 
   build-depends:
     , ascii-progress
