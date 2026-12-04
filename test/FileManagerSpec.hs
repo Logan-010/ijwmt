@@ -33,7 +33,47 @@ tests =
   | size <- [16384, 32768, 65536],
     len <- [1, 16383, 16384, 16385, 32768, 32769, 65536, 65537, 147457]
   ]
-    ++ [ ( "file manager: V2 file alignment and empty files",
+    ++ [ ( "file manager: hasChunk requires verified pieces and respects bounds",
+           withBase $ \base -> do
+             fm <- FM.fromTorrent base (v2Torrent 16384 True [("data", payload 32769)])
+             assertEqual False =<< FM.hasChunk fm "data" 0 1
+             FM.writeChunk fm "data" 0 (payload 32769)
+             assertEqual False =<< FM.hasChunk fm "data" 0 1
+             FM.recheck fm
+             assertEqual True =<< FM.hasChunk fm "data" 16383 2
+             assertEqual True =<< FM.hasChunk fm "data" 32768 1
+             assertEqual True =<< FM.hasChunk fm "data" 32769 0
+             forM_ [("missing", 0, 1), ("data", -1, 1), ("data", 0, -1), ("data", 32769, 1), ("data", 32770, 0)] $ \(name, start, size) ->
+               assertEqual False =<< FM.hasChunk fm name start size
+             FM.writeChunk fm "data" 16384 "X"
+             assertEqual False =<< FM.hasChunk fm "data" 16383 2
+             assertEqual True =<< FM.hasChunk fm "data" 0 16384
+             assertEqual True =<< FM.hasChunk fm "data" 32768 1
+         ),
+         ( "file manager: hasChunk accounts for cross-file pieces",
+           withBase $ \base -> do
+             let fs = [file "a" "abc", file "b" "def"]
+                 torrent = metadata 4 (BT.V1 (BT.TorrentV1 "v1" (map SHA1.hash ["abcd", "ef"]) fs False))
+             fm <- FM.fromTorrent base torrent
+             writeFiles fm [("a", "abc"), ("b", "def")]
+             FM.recheck fm
+             assertEqual True =<< FM.hasChunk fm "b" 0 3
+             FM.writeChunk fm "a" 0 "X"
+             assertEqual False =<< FM.hasChunk fm "b" 0 1
+             assertEqual True =<< FM.hasChunk fm "b" 1 2
+         ),
+         ( "file manager: hasChunk handles V2 alignment and virtual padding",
+           withBase $ \base -> do
+             fm <- FM.fromTorrent base (v2Torrent 16384 True [("a", "abc"), ("b", "def")])
+             FM.writeChunk fm "b" 0 "def"
+             FM.recheck fm
+             assertEqual False =<< FM.hasChunk fm "a" 0 3
+             assertEqual True =<< FM.hasChunk fm "b" 0 3
+             hybrid <- FM.fromTorrent base hybridTorrent
+             assertEqual True =<< FM.hasChunk hybrid ".pad/16381" 0 16381
+             assertEqual False =<< FM.hasChunk hybrid ".pad/16381" 16381 1
+         ),
+         ( "file manager: V2 file alignment and empty files",
            withBase $ \base -> do
              let torrent = v2Torrent 32768 True [("a", "abc"), ("empty", ""), ("b", payload 32769), ("c", "last")]
              fm <- FM.fromTorrent base torrent

@@ -1,10 +1,10 @@
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 
-module FileManager (FileManager (..), FileMeta (..), fromTorrent, readChunk, writeChunk, recheck) where
+module FileManager (FileManager (..), FileMeta (..), fromTorrent, hasChunk, readChunk, writeChunk, recheck) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, writeTVar)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO, writeTVar)
 import Control.Monad (forM, unless, when)
 import qualified Crypto.Hash.SHA1 as SHA1
 import qualified Crypto.Hash.SHA256 as SHA256
@@ -87,6 +87,20 @@ checkPath p = do
   when link (fail "Download path contains a symbolic link")
   let parent = takeDirectory p
   unless (parent == p) (checkPath parent)
+
+-- A range is available only when every piece it overlaps has been verified.
+hasChunk :: FileManager -> FilePath -> Integer -> Int -> IO Bool
+hasChunk FileManager {metadata, files, verified} relative start size =
+  case find ((== relative) . path) files of
+    Nothing -> pure False
+    Just file
+      | start < 0 || size < 0 || start > file.fileSize || toInteger size > file.fileSize - start -> pure False
+      | size == 0 || file.padding -> pure True
+      | otherwise -> do
+          pieces <- readTVarIO verified
+          let first = (file.offset + start) `div` metadata.pieceLength
+              lastPiece = (file.offset + start + toInteger size - 1) `div` metadata.pieceLength
+          pure (all (\i -> i <= toInteger (maxBound :: Int) && IntSet.member (fromInteger i) pieces) [first .. lastPiece])
 
 readChunk :: FileManager -> FilePath -> Integer -> Int -> IO (Maybe BS.ByteString)
 readChunk FileManager {root, files, lock} relative start size = withMVar lock $ \_ ->

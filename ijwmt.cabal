@@ -29,6 +29,7 @@ executable ijwmt
     Pb
     System.Args
     Torrent
+    WebSeed
 
   build-depends:
     , ascii-progress
@@ -140,6 +141,7 @@ test-suite ijwmt-test
     TrackerUDPSpec
     UTPSpec
     WireSpec
+    WebSeed
 
   build-depends:
     , ascii-progress

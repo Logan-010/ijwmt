@@ -4,9 +4,9 @@
 module Main (main) where
 
 import Control.Concurrent (newEmptyMVar, putMVar)
-import Control.Concurrent.Async (cancel, mapConcurrently_, waitAny, withAsync)
+import Control.Concurrent.Async (async, cancel, mapConcurrently_, waitAny, withAsync)
 import Control.Exception (Handler (..), IOException, bracket, catches, displayException, onException)
-import Control.Monad (forM, unless, void, (>=>))
+import Control.Monad (forM, unless, void, (>=>), when)
 import Data.BitTorrent (TorrentV1 (infoHash), TorrentV2 (infoHash))
 import qualified Data.BitTorrent as BT
 import qualified Data.BitTorrent.Bencode as BE
@@ -37,9 +37,10 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Error (tryIOError)
 import System.Timeout (timeout)
 import qualified Torrent as T
+import qualified WebSeed
 
 firstSuccessful :: Int -> [IO a] -> IO (Maybe a)
-firstSuccessful deadline = go 1
+firstSuccessful deadline = go (1 :: Int)
   where
     go _ [] = pure Nothing
     go n (action : rest) = do
@@ -128,6 +129,7 @@ main =
                               torrents <- forM torrentFiles $ \to -> do
                                 fm <- FM.fromTorrent base to
                                 FM.recheck fm
+                                void $ async (WebSeed.task to fm)
                                 pure (to, fm)
 
                               let mg =

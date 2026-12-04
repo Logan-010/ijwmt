@@ -4,9 +4,10 @@
 
 module Magnet (callback, newState, decodeMetadata) where
 
-import Control.Concurrent (MVar, newEmptyMVar, putMVar, readMVar)
+import Control.Concurrent (MVar, readMVar)
+import Control.Concurrent.Async (async)
 import Control.Concurrent.MVar (modifyMVar, newMVar)
-import Control.Monad (forM, unless, when)
+import Control.Monad (forM, unless, void, when)
 import qualified Crypto.Hash.SHA1 as SHA1
 import qualified Crypto.Hash.SHA256 as SHA256
 import qualified Data.BitTorrent as TR
@@ -23,6 +24,7 @@ import Network.PeerPool (PeerHandler)
 import Network.URL (URL)
 import System.Console.AsciiProgress (ProgressBar)
 import qualified Torrent as T
+import qualified WebSeed
 import Control.Concurrent.STM (TVar)
 
 decodeMetadata :: ByteString -> ByteString -> Either String TR.Torrent
@@ -55,7 +57,6 @@ callback :: MagnetState -> [URL] -> PeerHandler
 callback MagnetState {sig, base, infoHashes, bars, ready} webSeeds capabilities stream = do
   readMVar sig
   existing <- readMVar ready
-  meta <- newEmptyMVar
   manager <- case existing of
     Just fm -> pure fm
     Nothing -> do
@@ -68,16 +69,16 @@ callback MagnetState {sig, base, infoHashes, bars, ready} webSeeds capabilities 
       let raw = BS.concat blocks
       torrents <- mapM (either fail pure . (`decodeMetadata` raw)) infoHashes
       info <- case torrents of
-        t : _ -> pure t
+        t : _ -> pure (t {TR.webSeeds = webSeeds})
         [] -> fail "Magnet has no infohash"
-      putMVar meta info
       modifyMVar ready $ \case
         Just fm -> pure (Just fm, fm)
         Nothing -> do
           fm <- FM.fromTorrent base info
           FM.recheck fm
+          void $ async (WebSeed.task info fm)
           pure (Just fm, fm)
-  info <- readMVar meta
+  let info = FM.metadata manager
   T.callback sig bars info manager webSeeds capabilities stream
   where
     handshake =
