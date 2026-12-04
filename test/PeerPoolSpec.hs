@@ -2,13 +2,12 @@
 
 module PeerPoolSpec (tests) where
 
-import Capabilities (reserved)
 import Control.Concurrent.Async (cancel, wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryTakeMVar)
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM_, void, when)
 import qualified Crypto.Hash.SHA1 as SHA1
-import Data.BitTorrent.Wire (decodeHandshake, encodeHandshake)
+import Data.BitTorrent.Wire (ReservedFlag (..), decodeHandshake, encodeHandshake, generateReserved)
 import qualified Data.ByteString as BS
 import Network.BitTorrent (AnyPeerStream (..), PeerStream (..))
 import Network.BitTorrent.Transport.MSE (initiate, respond)
@@ -56,7 +55,7 @@ tcpFallback useUTP =
       withUTP $ \client _ -> do
         pool <- newPeerPool
         received <- newEmptyMVar
-        registerTorrent pool firstHash $ \stream -> readBytes stream 7 >>= putMVar received
+        registerTorrent pool firstHash $ \_ stream -> readBytes stream 7 >>= putMVar received
         let serve = bracket (fst <$> acceptTCP tcp) (NS.close . inner) $ \encrypted -> do
               void (readBytes encrypted 96)
               bracket (fst <$> acceptTCP tcp) (NS.close . inner) $ \plain -> do
@@ -75,7 +74,10 @@ secondHash :: BS.ByteString
 secondHash = SHA1.hash "second torrent"
 
 handshake :: BS.ByteString -> IO BS.ByteString
-handshake infoHash = either fail pure (encodeHandshake (BS.replicate 8 0) infoHash (BS.replicate 20 1))
+handshake infoHash = either fail pure (encodeHandshake (generateReserved peerCapabilities) infoHash (BS.replicate 20 1))
+
+peerCapabilities :: [ReservedFlag]
+peerCapabilities = [DHT, ExtensionProtocol]
 
 withPool :: (PeerPool -> NS.SockAddr -> IO a) -> IO a
 withPool use =
@@ -101,9 +103,9 @@ routing :: Bool -> IO ()
 routing encrypted = withPool $ \pool address -> do
   received <- newEmptyMVar
   forM_ [firstHash, secondHash] $ \infoHash ->
-    registerTorrent pool infoHash $ \stream -> do
+    registerTorrent pool infoHash $ \capabilities stream -> do
       bytes <- readBytes stream 7
-      putMVar received (infoHash, bytes)
+      putMVar received (infoHash, capabilities, bytes)
   forM_ [secondHash, firstHash] $ \infoHash ->
     withPeer address $ \peer -> do
       let exchange stream = do
@@ -115,12 +117,12 @@ routing encrypted = withPool $ \pool address -> do
       if encrypted
         then initiate infoHash peer >>= exchange
         else exchange peer
-      assertEqual (infoHash, "payload") =<< takeMVar received
+      assertEqual (infoHash, peerCapabilities, "payload") =<< takeMVar received
 
 slowPeer :: IO ()
 slowPeer = withPool $ \pool address -> do
   received <- newEmptyMVar
-  registerTorrent pool firstHash $ \stream -> readBytes stream 7 >>= putMVar received
+  registerTorrent pool firstHash $ \_ stream -> readBytes stream 7 >>= putMVar received
   withPeer address $ \_ ->
     withPeer address $ \peer -> do
       raw <- handshake firstHash
@@ -131,7 +133,7 @@ slowPeer = withPool $ \pool address -> do
 rejectedPeers :: IO ()
 rejectedPeers = withPool $ \pool address -> do
   received <- newEmptyMVar
-  let handler stream = writeBytes stream "ok" >> putMVar received ()
+  let handler _ stream = writeBytes stream "ok" >> putMVar received ()
       rejected infoHash = withPeer address $ \peer -> do
         handshake infoHash >>= writeBytes peer
         assertClosed peer
@@ -163,7 +165,9 @@ outgoing :: Bool -> BS.ByteString -> Bool -> IO ()
 outgoing fallback reply valid = withUTP $ \server address -> withUTP $ \client _ -> do
   pool <- newPeerPool
   received <- newEmptyMVar
-  registerTorrent pool firstHash $ \stream -> readBytes stream 7 >>= putMVar received
+  registerTorrent pool firstHash $ \capabilities stream -> do
+    bytes <- readBytes stream 7
+    putMVar received (capabilities, bytes)
   let serve = do
         when fallback $
           bracket (acceptUTP server) closeUTP $
@@ -176,7 +180,7 @@ outgoing fallback reply valid = withUTP $ \server address -> withUTP $ \client _
                 result <- respond (\identifier -> pure $ if identifier == SHA1.hash ("req2" <> firstHash) then Just firstHash else Nothing) peer
                 maybe (fail "Expected MSE connection") (pure . AnyPeerStream . snd) result
           (flags, hash, peerId) <- readBytes stream 68 >>= either fail pure . decodeHandshake
-          assertEqual reserved flags
+          assertEqual [FastExtension, ExtensionProtocol, BitTorrentV2] flags
           assertEqual firstHash hash
           assertEqual 20 (BS.length peerId)
           writeBytes stream (reply <> "payload")
@@ -186,7 +190,7 @@ outgoing fallback reply valid = withUTP $ \server address -> withUTP $ \client _
     if valid
       then do
         either (fail . show) pure result
-        assertEqual "payload" =<< takeMVar received
+        assertEqual (peerCapabilities, "payload") =<< takeMVar received
       else do
         case result of
           Left _ -> pure ()

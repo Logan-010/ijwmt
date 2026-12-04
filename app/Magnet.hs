@@ -20,6 +20,7 @@ import qualified Data.Map.Strict as Map
 import qualified FileManager as FM
 import qualified Network.BitTorrent.Wire as WN
 import Network.PeerPool (PeerHandler)
+import Network.URL (URL)
 import System.Console.AsciiProgress (ProgressBar)
 import qualified Torrent as T
 import Control.Concurrent.STM (TVar)
@@ -50,8 +51,8 @@ data MagnetState = MagnetState
 newState :: MVar () -> FilePath -> [ByteString] -> TVar (Map String ProgressBar) -> IO MagnetState
 newState sig base infoHashes bars = MagnetState sig base infoHashes bars <$> newMVar Nothing
 
-callback :: MagnetState -> PeerHandler
-callback MagnetState {sig, base, infoHashes, bars, ready} stream = do
+callback :: MagnetState -> [URL] -> PeerHandler
+callback MagnetState {sig, base, infoHashes, bars, ready} webSeeds capabilities stream = do
   readMVar sig
   existing <- readMVar ready
   meta <- newEmptyMVar
@@ -77,12 +78,12 @@ callback MagnetState {sig, base, infoHashes, bars, ready} stream = do
           FM.recheck fm
           pure (Just fm, fm)
   info <- readMVar meta
-  T.callback sig bars info manager stream
+  T.callback sig bars info manager webSeeds capabilities stream
   where
     handshake =
       WN.recvMessage stream >>= \case
         WE.Extended (0, raw) -> case EX.decodeHandshake raw of
-          Just capabilities -> case [(n, s) | (EX.Metadata s, n) <- capabilities, n > 0, n <= 255, s > 0, s <= 16 * 1024 * 1024] of
+          Just extensions -> case [(n, s) | (EX.Metadata s, n) <- extensions, n > 0, n <= 255, s > 0, s <= 16 * 1024 * 1024] of
             (n, s) : _ -> pure (n, fromInteger s)
             [] -> fail "Peer does not offer valid metadata"
           Nothing -> fail "Invalid extension handshake"

@@ -2,7 +2,7 @@
 
 module Data.BitTorrent.Wire (generatePeerId, ReservedFlag (..), generateReserved, encodeHandshake, decodeHandshake, Message (..), encodeMessage, decodeMessage, unpackInt) where
 
-import Data.Bits (Bits ((.|.)), shiftL)
+import Data.Bits (Bits ((.&.), (.|.)), shiftL)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.ByteString.Builder (toLazyByteString, word32BE)
@@ -25,14 +25,17 @@ generateReserved :: [ReservedFlag] -> ByteString
 generateReserved = BS.pack . foldl' setFlag (replicate 8 0)
   where
     setFlag bytes flag =
-      let (index, mask) = case flag of
-            DHT -> (7, 0x01)
-            FastExtension -> (7, 0x04)
-            ExtensionProtocol -> (5, 0x10)
-            BitTorrentV2 -> (7, 0x10)
+      let (index, mask) = reservedBit flag
        in [ if i == index then b .|. mask else b
-          | (i, b) <- zip [0 :: Integer ..] bytes
-          ]
+          | (i, b) <- zip [0 ..] bytes
+           ]
+
+reservedBit :: ReservedFlag -> (Int, Word8)
+reservedBit flag = case flag of
+  DHT -> (7, 0x01)
+  FastExtension -> (7, 0x04)
+  ExtensionProtocol -> (5, 0x10)
+  BitTorrentV2 -> (7, 0x10)
 
 encodeHandshake :: ByteString -> ByteString -> ByteString -> Either String ByteString
 encodeHandshake reserved infoHash peerId
@@ -48,12 +51,16 @@ encodeHandshake reserved infoHash peerId
           peerId
         ]
 
-decodeHandshake :: ByteString -> Either String (ByteString, ByteString, ByteString)
+decodeHandshake :: ByteString -> Either String ([ReservedFlag], ByteString, ByteString)
 decodeHandshake h
   | BS.length h /= 68 || BS.head h /= 19 || slice 1 19 h /= "BitTorrent protocol" = Left "Invalid handshake"
   | otherwise =
       Right
-        ( slice 20 8 h,
+        ( [ flag
+          | flag <- [minBound .. maxBound],
+            let (index, mask) = reservedBit flag,
+            BS.index h (20 + index) .&. mask /= 0
+          ],
           slice 28 20 h,
           slice 48 20 h
         )

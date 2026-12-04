@@ -45,6 +45,7 @@ executable ijwmt
     , network
     , stm
     , text
+    , url
 
   hs-source-dirs:   app
   default-language: Haskell2010

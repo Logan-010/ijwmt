@@ -31,12 +31,12 @@ tests =
         assertEqual 0 (AG.port args)
     ),
     ( "CLI rejects missing listener arguments",
-      mapM_ (\args -> AG.parse args >>= assertLeft) [["-i"], ["--interface"], ["-p"], ["--port"]]
+      mapM_ (assertLeft . AG.parse) [["-i"], ["--interface"], ["-p"], ["--port"]]
     ),
     ( "CLI rejects invalid ports",
-      mapM_ (\port -> AG.parse ["--port", port] >>= assertLeft) ["-1", "65536", "abc", "6881.0"]
+      mapM_ (\port -> assertLeft (AG.parse ["--port", port])) ["-1", "65536", "abc", "6881.0"]
     )
   ]
 
 parseArgs :: [String] -> IO AG.Args
-parseArgs args = AG.parse args >>= either fail pure
+parseArgs args = either fail pure (AG.parse args)

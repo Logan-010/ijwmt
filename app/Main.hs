@@ -5,7 +5,7 @@ module Main (main) where
 
 import Control.Concurrent (newEmptyMVar, putMVar)
 import Control.Concurrent.Async (cancel, mapConcurrently_, waitAny, withAsync)
-import Control.Exception (Handler (..), IOException, bracket, catches, displayException, onException, try)
+import Control.Exception (Handler (..), IOException, bracket, catches, displayException, onException)
 import Control.Monad (forM, unless, void, (>=>))
 import Data.BitTorrent (TorrentV1 (infoHash), TorrentV2 (infoHash))
 import qualified Data.BitTorrent as BT
@@ -34,13 +34,14 @@ import System.Console.AsciiProgress (displayConsoleRegions)
 import System.Directory (createDirectoryIfMissing)
 import System.Environment (getArgs)
 import System.IO (hPutStrLn, stderr)
+import System.IO.Error (tryIOError)
 import System.Timeout (timeout)
 import qualified Torrent as T
 
-firstSuccessful :: Int -> [IO a] -> IO a
-firstSuccessful deadline = go (1 :: Int)
+firstSuccessful :: Int -> [IO a] -> IO (Maybe a)
+firstSuccessful deadline = go 1
   where
-    go _ [] = fail "There are no viable trackers"
+    go _ [] = pure Nothing
     go n (action : rest) = do
       result <-
         timeout deadline $
@@ -49,7 +50,7 @@ firstSuccessful deadline = go (1 :: Int)
                         Handler (\(err :: HttpException) -> pure (Left (displayException err)))
                       ]
       case result of
-        Just (Right value) -> pure value
+        Just (Right value) -> pure $ Just value
         Just (Left err) -> putStrLn ("Tracker failed: " ++ err) >> go (n + 1) rest
         Nothing -> putStrLn "Tracker timed out; trying the next tracker." >> go (n + 1) rest
 
@@ -131,8 +132,9 @@ main =
 
                               let mg =
                                     [ ( nm,
-                                        ifh,
-                                        state,
+                                         ifh,
+                                         state,
+                                         MG.webSeed m,
                                         [ TR.new manager url ifh peerId port 0 0 1 Started True 50
                                         | url <- MG.trackerUrl m
                                         ]
@@ -146,15 +148,14 @@ main =
                                     [ ( nm,
                                         ifh,
                                         fm,
-                                        tf,
+                                         to,
                                         [ TR.new manager url ifh peerId port 0 0 remaining Started True 50
                                         | url <-
                                             List.concat $
                                               maybeToList (BT.announce to) : BT.announceList to
                                         ]
                                       )
-                                    | tf <- torrentFiles,
-                                      (to, fm) <- torrents,
+                                    | (to, fm) <- torrents,
                                       let nm = BT.name to,
                                       (ifh, remaining) <- case BT.version to of
                                         BT.V1 t -> [(t.infoHash, bytesLeft t.files)]
@@ -164,8 +165,8 @@ main =
 
                               magnetPeers <-
                                 mapM
-                                  ( \(nm, hsh, state, tra) -> do
-                                      registerTorrent pool (BS.take 20 hsh) $ M.callback state
+                                  ( \(nm, hsh, state, seeds, tra) -> do
+                                      registerTorrent pool (BS.take 20 hsh) $ M.callback state seeds
 
                                       case nm of
                                         Just n ->
@@ -173,25 +174,33 @@ main =
                                         Nothing -> putStrLn "Getting peers for a magnet"
 
                                       pl <- selectTracker (catMaybes tra)
-
-                                      putStrLn $ "Got some peers (" ++ show (length (TR.peers pl)) ++ "), connecting."
-
-                                      pure (BS.take 20 hsh, TR.peers pl)
+                                      case pl of
+                                        Just l -> do
+                                          putStrLn $ "Got some peers (" ++ show (length (TR.peers l)) ++ "), connecting."
+                                          pure (BS.take 20 hsh, TR.peers l)
+                                        Nothing ->
+                                          fail "No peers found for magnet; peers are required to download metadata."
                                   )
                                   mg
 
                               torrentPeers <-
                                 mapM
                                   ( \(nm, hsh, fm, tf, tra) -> do
-                                      registerTorrent pool (BS.take 20 hsh) $ T.callback sig bs tf fm
+                                      registerTorrent pool (BS.take 20 hsh) $ T.callback sig bs tf fm (BT.webSeeds tf)
 
                                       putStrLn $ "Getting peers for your torrent \"" ++ show nm ++ "\"."
 
                                       pl <- selectTracker (catMaybes tra)
 
-                                      putStrLn $ "Got some peers (" ++ show (length (TR.peers pl)) ++ "), connecting."
+                                      let addresses = maybe [] TR.peers pl
+                                      if null addresses
+                                        then putStrLn $
+                                          if null (BT.webSeeds tf)
+                                            then "No peers found. Waiting for incoming peers."
+                                            else "No peers found. Web seeds are available."
+                                        else putStrLn $ "Got some peers (" ++ show (length addresses) ++ "), connecting."
 
-                                      pure (BS.take 20 hsh, TR.peers pl)
+                                      pure (BS.take 20 hsh, addresses)
                                   )
                                   tr
 
@@ -201,13 +210,15 @@ main =
 
                               let peers = List.nub [(hsh, TR.ip peer) | (hsh, addresses) <- magnetPeers ++ torrentPeers, peer <- addresses]
                                   connect (hsh, addr) =
-                                    void
-                                      ( try (connectToPeerWith pool outgoing (not (AG.noTcp c)) hsh addr) ::
-                                          IO (Either IOException ())
-                                      )
+                                    void $
+                                      tryIOError (connectToPeerWith pool outgoing (not (AG.noTcp c)) hsh addr)
 
                               withAsync (mapConcurrently_ connect peers) $ \_ ->
                                 unless (null tasks) (void $ waitAny tasks)
   where
     bytesLeft files = fromInteger $ min (toInteger (maxBound :: Int)) (sum (map BT.length files))
-    selectTracker trackers = firstSuccessful 20000000 (map TR.announce trackers)
+    selectTracker trackers = firstSuccessful 20000000 (map announcePeers trackers)
+    announcePeers tracker = do
+      response <- TR.announce tracker
+      when (null (TR.peers response)) (fail "Tracker returned no peers")
+      pure response

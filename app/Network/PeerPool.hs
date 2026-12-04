@@ -13,7 +13,7 @@ import Control.Exception (bracket, bracket_, finally, mask, onException, try)
 import Control.Monad (forever, unless, void, when)
 import qualified Crypto.Hash.SHA1 as SHA1
 import qualified Data.Bifunctor as BF
-import Data.BitTorrent.Wire (decodeHandshake, encodeHandshake, generatePeerId)
+import Data.BitTorrent.Wire (ReservedFlag, decodeHandshake, encodeHandshake, generatePeerId)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
@@ -24,7 +24,7 @@ import Network.BitTorrent.Transport.UTP (UTP, acceptUTP, closeUTP, connectUTP)
 import Network.Socket (SockAddr, close)
 import System.Timeout (timeout)
 
-type PeerHandler = AnyPeerStream -> IO ()
+type PeerHandler = [ReservedFlag] -> AnyPeerStream -> IO ()
 
 data PeerPool = PeerPool (TVar (Map.Map ByteString PeerHandler, Map.Map ByteString ByteString)) QSem ByteString
 
@@ -80,10 +80,11 @@ connectToPeerWith pool@(PeerPool _ workers peerId) utp tcp infoHash addr =
     run peer = do
       result <- timeout 15000000 $ do
         either fail (writeBytes peer) (encodeHandshake reserved infoHash peerId)
-        (_, remoteHash, _) <- readBytes peer 68 >>= either fail pure . decodeHandshake
+        (capabilities, remoteHash, _) <- readBytes peer 68 >>= either fail pure . decodeHandshake
         unless (remoteHash == infoHash) (fail "Peer info hash does not match handshake")
-      maybe (fail "Peer handshake timed out") pure result
-      offloadPeer pool infoHash peer
+        pure capabilities
+      capabilities <- maybe (fail "Peer handshake timed out") pure result
+      offloadPeer pool infoHash capabilities peer
 
 acceptTCPTask :: PeerPool -> TCP -> IO (Async ())
 acceptTCPTask pool tcp =
@@ -104,21 +105,21 @@ acceptTask pool@(PeerPool torrents workers peerId) acceptPeer closePeer =
             let (expected, stream) = case response of
                   Nothing -> (Nothing, AnyPeerStream peer)
                   Just (infoHash, mse) -> (Just infoHash, AnyPeerStream mse)
-            (_, infoHash, _) <- readBytes stream 68 >>= either fail pure . decodeHandshake
+            (capabilities, infoHash, _) <- readBytes stream 68 >>= either fail pure . decodeHandshake
             when (maybe False (/= infoHash) expected) (fail "MSE info hash does not match handshake")
             known <- Map.member infoHash . fst <$> readTVarIO torrents
             unless known (fail "Unknown torrent info hash")
             either fail (writeBytes stream) (encodeHandshake reserved infoHash peerId)
-            pure (infoHash, stream)
+            pure (infoHash, capabilities, stream)
           case result of
             Nothing -> pure ()
-            Just (infoHash, stream) -> offloadPeer pool infoHash stream
+            Just (infoHash, capabilities, stream) -> offloadPeer pool infoHash capabilities stream
         run =
           void (try (restore work) :: IO (Either IOError ()))
             `finally` (closePeer peer `finally` signalQSem workers)
     void (forkIO run) `onException` (closePeer peer `finally` signalQSem workers)
 
-offloadPeer :: PeerPool -> ByteString -> AnyPeerStream -> IO ()
-offloadPeer (PeerPool torrents _ _) infoHash stream = do
+offloadPeer :: PeerPool -> ByteString -> [ReservedFlag] -> AnyPeerStream -> IO ()
+offloadPeer (PeerPool torrents _ _) infoHash capabilities stream = do
   handler <- Map.lookup infoHash . fst <$> readTVarIO torrents
-  maybe (fail "Unknown torrent info hash") ($ stream) handler
+  maybe (fail "Unknown torrent info hash") (\handle -> handle capabilities stream) handler

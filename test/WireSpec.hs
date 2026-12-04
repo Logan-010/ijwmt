@@ -11,9 +11,11 @@ import TestSupport
 
 tests :: [Test]
 tests =
-  [ ("handshake: decode a protocol fixture", assertEqual (Right (reserved, infoHash, peerId)) (decodeHandshake handshake)),
+  [ ("handshake: decode a protocol fixture", assertEqual (Right (capabilities, infoHash, peerId)) (decodeHandshake handshake)),
     ("handshake: encode a protocol fixture", assertEqual (Right handshake) (encodeHandshake reserved infoHash peerId)),
-    ("handshake: round trip binary fields", assertEqual (Right (reserved, infoHash, peerId)) (encodeHandshake reserved infoHash peerId >>= decodeHandshake)),
+    ("handshake: round trip binary fields", assertEqual (Right (capabilities, infoHash, peerId)) (encodeHandshake reserved infoHash peerId >>= decodeHandshake)),
+    ("handshake: no capabilities", assertEqual (Right ([], infoHash, peerId)) (encodeHandshake (BS.replicate 8 0) infoHash peerId >>= decodeHandshake)),
+    ("handshake: ignore unknown reserved bits", assertEqual (Right ([], infoHash, peerId)) (encodeHandshake (BS.pack [255, 255, 255, 255, 255, 239, 255, 234]) infoHash peerId >>= decodeHandshake)),
     ("reserved: no flags", assertEqual (BS.replicate 8 0) (generateReserved [])),
     ("reserved: all flags", assertEqual reserved (generateReserved [minBound .. maxBound])),
     ("reserved: duplicate flags are idempotent", assertEqual (generateReserved [DHT]) (generateReserved [DHT, DHT])),
@@ -26,6 +28,9 @@ tests =
              (ExtensionProtocol, BS.pack [0, 0, 0, 0, 0, 16, 0, 0]),
              (BitTorrentV2, BS.pack [0, 0, 0, 0, 0, 0, 0, 16])
            ]
+       ]
+    ++ [ ("handshake: decode " ++ show flag, assertEqual (Right ([flag], infoHash, peerId)) (encodeHandshake (generateReserved [flag]) infoHash peerId >>= decodeHandshake))
+       | flag <- capabilities
        ]
     ++ [ ("handshake: reject " ++ label, assertLeft (decodeHandshake raw))
        | (label, raw) <-
@@ -76,6 +81,7 @@ tests =
        | msg <- [HashRequest ("", 0, 0, 0, 0), HashReject ("", 0, 0, 0, 0), Hashes ("", 0, 0, 0, 0, []), Hashes (root, 0, 0, 0, 0, ["short"])]
        ]
   where
+    capabilities = [DHT, FastExtension, ExtensionProtocol, BitTorrentV2]
     reserved = BS.pack [0, 0, 0, 0, 0, 16, 0, 21]
     infoHash = BS.pack [0 .. 19]
     peerId = BS.pack [236 .. 255]
