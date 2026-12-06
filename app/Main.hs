@@ -61,7 +61,7 @@ main =
     case AG.parse args of
       Left e -> hPutStrLn stderr $ "CLI parse error: " ++ e
       Right c
-        | AG.help c -> hPutStrLn stderr AG.helpStr
+        | AG.help c || (null (AG.magnets c) && null (AG.files c)) -> hPutStrLn stderr AG.helpStr
         | AG.version c -> hPutStrLn stderr AG.versionStr
         | otherwise -> do
             for_ (AG.out c) (createDirectoryIfMissing True)
@@ -179,7 +179,7 @@ main =
                                     
                                     case pl of
                                       Just l -> do
-                                        putStrLn $ "Got " ++ show (length (TR.peers l)) ++ "peers, connecting."
+                                        putStrLn $ "Got " ++ show (length (TR.peers l)) ++ " peers, connecting."
                                         pure (BS.take 20 hsh, TR.peers l)
                                       Nothing ->
                                         fail "No peers found for magnet; peers are required to download metadata."
