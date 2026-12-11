@@ -1,4 +1,8 @@
+![IJWMT logo](./icon.png)
+
 # IJWMT (I Just Want My Torrent)
+
+Purely functional minimalist BitTorrent client in your terminal
 
 <!--toc:start-->
 - [IJWMT (I Just Want My Torrent)](#ijwmt-i-just-want-my-torrent)
@@ -9,8 +13,6 @@
     - [Tracker Protocols](#tracker-protocols)
     - [BitTorrent Protocols and Extensions](#bittorrent-protocols-and-extensions)
 <!--toc:end-->
-
-Purely functional minimalist BitTorrent client in your terminal
 
 ## TO-DO
 
