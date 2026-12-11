@@ -5,10 +5,9 @@
 module Torrent (callback) where
 
 import Control.Concurrent (MVar, readMVar)
-import Control.Exception (try)
 import Data.BitTorrent (Torrent)
 import qualified Data.BitTorrent as TR
-import Data.BitTorrent.Wire (ReservedFlag (FastExtension, BitTorrentV2))
+import Data.BitTorrent.Wire (Message (..), ReservedFlag (BitTorrentV2, FastExtension))
 import Data.ByteString (ByteString)
 import Data.Map (Map)
 import qualified Data.Map as Map
@@ -21,6 +20,7 @@ import qualified FileManager as FM
 import qualified Network.BitTorrent.Wire as WI
 import Network.PeerPool (PeerHandler)
 import Pb (Bars, getBar)
+import System.IO.Error (tryIOError)
 
 data PieceAvailability
   = Unknown
@@ -47,7 +47,8 @@ data PeerState = PeerState
     availability :: PieceAvailability,
     outgointRequests :: Map Request Timestamp,
     incomingRequests :: Map Request Timestamp,
-    fastEnabled :: Bool,
+    fast :: Bool,
+    v2 :: Bool,
     localAllowedFast :: Set Word32,
     peerAllowedFast :: Set Word32,
     suggestedPieces :: Set Word32
@@ -55,11 +56,13 @@ data PeerState = PeerState
   deriving (Show, Eq)
 
 newPeerState :: [ReservedFlag] -> PeerState
-newPeerState capabilities
-  | FastExtension `elem` capabilities = defaultState True
-  | otherwise = defaultState False
+newPeerState [] = defaultState
   where
-    defaultState fast = PeerState True False True False Unknown Map.empty Map.empty fast Set.empty Set.empty Set.empty
+    defaultState = PeerState True False True False Unknown Map.empty Map.empty False False Set.empty Set.empty Set.empty
+newPeerState (h : t)
+  | h == BitTorrentV2 = (newPeerState t) {v2 = True}
+  | h == FastExtension = (newPeerState t) {fast = True}
+  | otherwise = newPeerState t
 
 callback :: MVar () -> Bars -> Torrent -> FileManager -> PeerHandler
 callback sig bars torrent _fm capabilities stream = do
@@ -72,12 +75,19 @@ callback sig bars torrent _fm capabilities stream = do
 
   _bar <- getBar bars (TX.unpack $ TR.name torrent) size
 
-  -- TODO: handle network messages, and write chunks to the file (be sure to increment the progress bar)
-  let _v2 = BitTorrentV2 `elem` capabilities
-  
   let handlePeerMessage state =
-        try (WI.recvMessage stream) >>= \case
-          Left (_ :: IOError) -> handlePeerMessage state
-          Right _msg -> pure ()
+        tryIOError (WI.recvMessage stream) >>= \case
+          Left _ -> handlePeerMessage state
+          Right msg ->
+            ( case msg of
+                KeepAlive -> tryIOError (WI.sendMessage stream KeepAlive) >> pure state
+                Choke -> pure $ state {peerChoking = True}
+                Unchoke -> pure $ state {peerChoking = False}
+                Interested -> pure $ state {peerInterested = True}
+                NotInterested -> pure $ state {peerInterested = False}
+                -- TODO: handle network messages, and write chunks to the file (be sure to increment the progress bar)
+                _ -> pure state
+            )
+              >>= handlePeerMessage
 
   handlePeerMessage $ newPeerState capabilities
